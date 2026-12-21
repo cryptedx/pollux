@@ -18,13 +18,13 @@ public static class PolluxFileTools
             (string[] sources, string destination, CancellationToken ct = default) =>
                 RunAsync(actions, gate, FileOperationKind.Copy, sources, destination, null, null, ct),
             "pollux_copy",
-            $"Copies files and folders into a destination folder with Pollux (Windows shell copy; a name that exists already gets a new name, nothing is overwritten). {PathHint}",
+            $"Copies files and folders into a destination folder with Pollux's transfer queue. A file whose name exists there gets a new name (\"a (2).txt\"), a folder that exists is merged, nothing is overwritten; symbolic links and junctions are skipped and reported. Waits until the copy is done. {PathHint}",
             PolluxToolJson.Default),
         CopilotTools.Define(
             (string[] sources, string destination, CancellationToken ct = default) =>
                 RunAsync(actions, gate, FileOperationKind.Move, sources, destination, null, null, ct),
             "pollux_move",
-            $"Moves files and folders into a destination folder with Pollux (undoable in Explorer). {PathHint}",
+            $"Moves files and folders into a destination folder with Pollux's transfer queue (Ctrl+Z in Pollux undoes it). A file whose name exists there gets a new name, nothing is overwritten. Waits until the move is done. {PathHint}",
             PolluxToolJson.Default),
         CopilotTools.Define(
             (string path, string newName, CancellationToken ct = default) =>

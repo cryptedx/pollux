@@ -120,8 +120,7 @@ internal sealed partial class DownloadsStack : Window
         ToolTipService.SetToolTip(toggle, "Grid / list");
         toggle.Click += (_, _) =>
         {
-            _app.Services.Settings.Downloads.GridView = !_app.Services.Settings.Downloads.GridView;
-            _app.Services.SaveSettings();
+            _app.Services.UpdateSettings(s => s.Downloads.GridView = !s.Downloads.GridView);
             Render();
             Place();
         };

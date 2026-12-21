@@ -34,7 +34,10 @@ let targets;
 try {
   targets = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
 } catch (e) {
-  fail(`no DevTools endpoint on 127.0.0.1:${port} (${e.cause?.code ?? e.message}). Is Pollux running with remote debugging and the tunnel up?`);
+  // WebView2 starts its browser, and with it the DevTools port, only for Pollux's first web page.
+  fail(`no DevTools endpoint on 127.0.0.1:${port} (${e.cause?.code ?? e.message}).\n` +
+    'DevTools listens only once Pollux shows a web page (Copilot panel, preview, terminal, Notes, Snap Board, ' +
+    'Space Map): open one and retry. Otherwise: is Pollux running with remote debugging (scripts/vm.sh run) and the tunnel up?');
 }
 const pages = targets.filter(t => t.type === 'page');
 

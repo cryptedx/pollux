@@ -47,7 +47,7 @@ public sealed class GuardRuleSettings
     public List<string> AskCommands { get; set; } = [];
     public List<string> ProtectedPaths { get; set; } = [];
 
-    /// <summary>Places whose content makes a Chat a Tainted Chat, in addition to Downloads, Inbox, Temp and archives (same pattern rules as <see cref="ProtectedPaths"/>).</summary>
+    /// <summary>Places whose content makes a Chat a Tainted Chat, in addition to the Untrusted Places, network locations and archives (same pattern rules as <see cref="ProtectedPaths"/>).</summary>
     public List<string> UntrustedPaths { get; set; } = [];
 }
 

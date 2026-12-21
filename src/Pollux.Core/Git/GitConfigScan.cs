@@ -6,7 +6,9 @@ namespace Pollux.Core.Git;
 /// Scans a repository's own git config for keys that make git run commands or read further files (SECURITY.md S-01,
 /// ADR 0006): any <c>filter.*</c>, <c>diff.*.command</c>/<c>textconv</c>, <c>merge.*.driver</c>, <c>include.*</c>,
 /// <c>includeIf.*</c> and the command settings <c>core.fsmonitor</c>, <c>core.sshCommand</c>, <c>core.pager</c>,
-/// <c>core.editor</c>, <c>core.hooksPath</c>, <c>core.attributesFile</c>. The tokenizer follows git's own config
+/// <c>core.editor</c>, <c>core.hooksPath</c>, <c>core.attributesFile</c>, plus the keys that make status read or fetch
+/// from elsewhere: <c>core.worktree</c>, <c>core.excludesFile</c>, <c>extensions.partialClone</c> and the <c>remote.*</c> promisor,
+/// <c>uploadpack</c>, <c>receivepack</c> and <c>vcs</c> settings. The tokenizer follows git's own config
 /// parser (sections, subsections, legacy <c>[a.b]</c> headers, quotes, escapes, comments, line continuations), so a
 /// key git reads cannot hide from the scan. Text git would reject counts as refused (fail closed). This is the second
 /// line of defence; trust is the first.
@@ -18,7 +20,7 @@ public static class GitConfigScan
 
     private static readonly HashSet<string> CoreCommandKeys = new(StringComparer.Ordinal)
     {
-        "fsmonitor", "sshcommand", "pager", "editor", "hookspath", "attributesfile",
+        "fsmonitor", "sshcommand", "pager", "editor", "hookspath", "attributesfile", "worktree", "excludesfile",
     };
 
     /// <summary>The first refused key in <paramref name="config"/> (as "section.subsection.key", section and key lowercase), or null when it is clean.</summary>
@@ -65,6 +67,8 @@ public static class GitConfigScan
             "filter" or "include" or "includeif" => true,
             "diff" => hasSubsection && key is "command" or "textconv",
             "merge" => hasSubsection && key == "driver",
+            "extensions" => !hasSubsection && key == "partialclone",
+            "remote" => hasSubsection && key is "promisor" or "partialclonefilter" or "uploadpack" or "receivepack" or "vcs",
             "core" => !hasSubsection && CoreCommandKeys.Contains(key),
             _ => false,
         };

@@ -171,64 +171,11 @@ public sealed class RecycleBinTests
     // ---------------- commands ----------------
 
     [TestMethod]
-    [DataRow("file.delete")]
-    [DataRow("file.deletePermanent")]
-    public void DeletingInTheRecycleBinIsForGood(string id) =>
-        Assert.AreEqual(RecycleBinCommands.DeletePermanent, RecycleBinCommands.Route(id, inRecycleBin: true));
-
-    [TestMethod]
-    [DataRow("file.open")]
-    [DataRow("file.rename")]
-    [DataRow("file.copy")]
-    [DataRow("file.cut")]
-    [DataRow("file.paste")]
-    [DataRow("file.copyToOther")]
-    [DataRow("file.moveToOther")]
-    [DataRow("file.newFolder")]
-    [DataRow("file.openWith")]
-    [DataRow("file.properties")]
-    [DataRow("file.copyPath")]
-    [DataRow("file.shellMenu")]
-    [DataRow("file.showInExplorer")]
-    [DataRow("bookmark.addSelection")]
-    [DataRow("integration.vscode")]
-    [DataRow("integration.copilot")]
-    [DataRow("tab.moveToNewWindow")]
-    [DataRow("copilot.action.explain")]
-    public void FileCommandsAreIgnoredInTheRecycleBin(string id) => Assert.IsNull(RecycleBinCommands.Route(id, inRecycleBin: true));
-
-    [TestMethod]
-    [DataRow("file.preview")]
-    [DataRow("file.selectAll")]
-    [DataRow("file.selectNone")]
-    [DataRow("file.invertSelection")]
-    [DataRow("file.selectByPattern")]
-    [DataRow("file.deselectByPattern")]
-    [DataRow("view.refresh")]
-    [DataRow("nav.back")]
-    [DataRow("tab.new")]
-    [DataRow("filter.show")]
-    [DataRow(RecycleBinCommands.Restore)]
-    [DataRow(RecycleBinCommands.DeletePermanent)]
-    [DataRow(RecycleBinCommands.Empty)]
-    public void ViewingAndRecycleCommandsRunInTheRecycleBin(string id) => Assert.AreEqual(id, RecycleBinCommands.Route(id, inRecycleBin: true));
-
-    [TestMethod]
     public void RecycleBinCommandsAreInThePalette()
     {
         var ids = CommandRegistry.Commands(new CopilotSettings(), copilotAvailable: false).Where(c => c.ShowInPalette).Select(c => c.Id).ToList();
 
         CollectionAssert.IsSubsetOf(new[] { "nav.recycleBin", RecycleBinCommands.Restore, RecycleBinCommands.DeletePermanent, RecycleBinCommands.Empty }, ids);
-    }
-
-    [TestMethod]
-    public void RestoreAndDeleteNeedTheRecycleBin()
-    {
-        Assert.IsNull(RecycleBinCommands.Route(RecycleBinCommands.Restore, inRecycleBin: false));
-        Assert.IsNull(RecycleBinCommands.Route(RecycleBinCommands.DeletePermanent, inRecycleBin: false));
-        Assert.AreEqual(RecycleBinCommands.Empty, RecycleBinCommands.Route(RecycleBinCommands.Empty, inRecycleBin: false));
-        Assert.AreEqual("file.copy", RecycleBinCommands.Route("file.copy", inRecycleBin: false));
-        Assert.AreEqual("file.delete", RecycleBinCommands.Route("file.delete", inRecycleBin: false));
     }
 
     [TestMethod]

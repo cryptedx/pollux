@@ -105,4 +105,35 @@ public sealed class ChatStoreTests
 
         Assert.IsEmpty(new ChatStore(_dir).List());
     }
+
+    [TestMethod]
+    public void BrokenFileIsMovedAsideAndNotLostBySave()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(Path.Combine(_dir, "chats.json"), "{ not json");
+
+        new ChatStore(_dir).Save(Record("pollux-1", "new", 1));
+
+        Assert.AreEqual("{ not json", File.ReadAllText(Path.Combine(_dir, "chats.json.broken")));
+        Assert.HasCount(1, new ChatStore(_dir).List());
+    }
+
+    [TestMethod]
+    public void UnreadableFileBlocksSave()
+    {
+        var store = new ChatStore(_dir);
+        store.Save(Record("pollux-1", "keep", 1));
+        var file = Path.Combine(_dir, "chats.json");
+        var before = File.ReadAllText(file);
+
+        var locked = new ChatStore(_dir);
+        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            Assert.IsEmpty(locked.List());
+            locked.Save(Record("pollux-2", "lost", 2));
+        }
+
+        Assert.AreEqual(before, File.ReadAllText(file));
+        Assert.HasCount(1, locked.List(), "reads again once the file is free");
+    }
 }

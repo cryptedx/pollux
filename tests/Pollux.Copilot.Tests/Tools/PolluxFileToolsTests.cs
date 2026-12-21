@@ -185,7 +185,10 @@ public sealed class PolluxFileToolsTests
     [DataRow("..")]
     [DataRow("  ")]
     [DataRow("name.")]
-    public async Task RenameTakesAPlainNameOnly(string newName)
+    [DataRow("CON")]
+    [DataRow("nul.txt")]
+    [DataRow("tab\there")]
+    public async Task RenameTakesAValidPlainNameOnly(string newName)
     {
         var result = await Call("pollux_rename", ("path", @"C:\work\a.pdf"), ("newName", newName));
 

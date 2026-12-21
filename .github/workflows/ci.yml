@@ -44,6 +44,12 @@ jobs:
         if: matrix.platform == 'x64'
         run: dotnet test --project tests/Pollux.Copilot.Tests -c Release
 
+      # The Snap Board page (snap-core.js, snap.js) with the runner's node, no packages; bash expands the glob.
+      - name: Test web
+        if: matrix.platform == 'x64'
+        shell: bash
+        run: node --test tests/web/*.test.js
+
       # The RID follows from Platform (win-x64 / win-arm64). No -r: it would change every project's restore and fail locked mode.
       - name: Publish (Native AOT)
         run: dotnet publish src/Pollux.App -c Release -p:Platform=${{ matrix.platform }} -o artifacts/${{ matrix.rid }}

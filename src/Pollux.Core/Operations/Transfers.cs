@@ -4,27 +4,33 @@ namespace Pollux.Core.Operations;
 public sealed class Transfers
 {
     private readonly object _gate = new();
-    private readonly List<(TransferJob Job, Func<TransferConflict, Task<ConflictDecision>> Ask)> _pending = [];
+    private readonly List<Pending> _pending = [];
     private readonly List<TransferJob> _jobs = [];
-    private bool _running;
+    private bool _pumping;
+    private bool _transferring;
 
     /// <summary>Raised (on a worker thread) when a job is added, changes state or makes progress.</summary>
     public event Action<TransferJob>? Changed;
-
-    /// <summary>Raised (on a worker thread) once per job that ran, after it ended (completed, cancelled or failed).</summary>
-    public event Action<TransferJob>? Finished;
 
     public IReadOnlyList<TransferJob> Jobs
     {
         get { lock (_gate) return _jobs.ToList(); }
     }
 
+    /// <summary>
+    /// A Transfer runs, waits or still reports its end: true until the <c>finished</c> callback of the last one has
+    /// returned, false once its <see cref="TransferJob.Ended"/> completes.
+    /// </summary>
     public bool IsBusy
     {
-        get { lock (_gate) return _running || _pending.Count > 0; }
+        get { lock (_gate) return _transferring || _pending.Count > 0; }
     }
 
-    public TransferJob Enqueue(TransferRequest request, Func<TransferConflict, Task<ConflictDecision>> ask)
+    /// <param name="finished">
+    /// Called on the worker thread once the job has ended (also when it was cancelled before it ran), before the next job
+    /// starts and while the queue still counts as busy. Whoever goes on after the end awaits <see cref="TransferJob.Ended"/>.
+    /// </param>
+    public TransferJob Enqueue(TransferRequest request, Func<TransferConflict, Task<ConflictDecision>> ask, Action<TransferJob>? finished = null)
     {
         var job = new TransferJob(request);
         job.ProgressChanged += () => Changed?.Invoke(job);
@@ -32,10 +38,10 @@ public sealed class Transfers
         lock (_gate)
         {
             _jobs.Add(job);
-            _pending.Add((job, ask));
-            if (!_running)
+            _pending.Add(new(job, ask, finished));
+            if (!_pumping)
             {
-                _running = true;
+                _pumping = true;
                 _ = Task.Run(PumpAsync);
             }
         }
@@ -61,27 +67,28 @@ public sealed class Transfers
     {
         while (true)
         {
-            (TransferJob Job, Func<TransferConflict, Task<ConflictDecision>> Ask) next;
+            Pending next;
             lock (_gate)
             {
                 if (_pending.Count == 0)
                 {
-                    _running = false;
+                    _pumping = false;
                     return;
                 }
 
                 next = _pending[0];
                 _pending.RemoveAt(0);
+                _transferring = true;
             }
 
-            if (next.Job.CancellationToken.IsCancellationRequested)
-            {
-                next.Job.SetState(TransferState.Cancelled);
-                continue;
-            }
+            if (next.Job.CancellationToken.IsCancellationRequested) next.Job.SetState(TransferState.Cancelled);
+            else await TransferRunner.RunAsync(next.Job, next.Ask, CancellationToken.None).ConfigureAwait(false);
 
-            await TransferRunner.RunAsync(next.Job, next.Ask, CancellationToken.None).ConfigureAwait(false);
-            Finished?.Invoke(next.Job);
+            next.Finished?.Invoke(next.Job);
+            lock (_gate) _transferring = false;
+            next.Job.MarkEnded();
         }
     }
+
+    private sealed record Pending(TransferJob Job, Func<TransferConflict, Task<ConflictDecision>> Ask, Action<TransferJob>? Finished);
 }

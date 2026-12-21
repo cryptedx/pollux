@@ -1,11 +1,9 @@
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Pollux.App.Interop;
 using Pollux.App.Views;
 using Pollux.Core.Clipboard;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage.Streams;
-using WinClipboard = Windows.ApplicationModel.DataTransfer.Clipboard;
 
 namespace Pollux.App.Services;
 
@@ -125,29 +123,11 @@ internal static class ClipboardPasteBack
                 break;
         }
 
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                var before = Native.GetClipboardSequenceNumber();
-                WinClipboard.SetContent(data);
-                WinClipboard.Flush();
-                _ownFrom = before;
-                _ownTo = Native.GetClipboardSequenceNumber();
-                return true;
-            }
-            catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
-            {
-                // Another app has the clipboard open: try again shortly.
-                if (attempt >= 4)
-                {
-                    CrashLog.Trace("clipboard: busy, paste back failed: " + ex.Message);
-                    return false;
-                }
-
-                await Task.Delay(50);
-            }
-        }
+        var before = Native.GetClipboardSequenceNumber();
+        if (!await ClipboardWriter.SetAsync(data, "clipboard: busy, paste back failed")) return false;
+        _ownFrom = before;
+        _ownTo = Native.GetClipboardSequenceNumber();
+        return true;
     }
 
     /// <summary>Brings <paramref name="hwnd"/> to the front and waits until Windows made it the foreground window.</summary>

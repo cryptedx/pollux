@@ -68,13 +68,6 @@ public sealed class UndoHistory(int capacity = UndoHistory.DefaultCapacity)
         }
     }
 
-    /// <summary>Records every job of <paramref name="transfers"/> that did something, when it ends.</summary>
-    public void Follow(Transfers transfers)
-    {
-        ArgumentNullException.ThrowIfNull(transfers);
-        transfers.Finished += job => Record(UndoEntry.Transfer(job));
-    }
-
     public UndoResult Undo(IUndoTarget target) => Run(target, redo: false);
 
     public UndoResult Redo(IUndoTarget target) => Run(target, redo: true);

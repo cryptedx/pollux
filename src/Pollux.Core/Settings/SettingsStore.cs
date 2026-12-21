@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -9,67 +10,77 @@ public sealed record SettingsResult(PolluxSettings Settings, string? Error)
     public bool IsValid => Error is null;
 }
 
-/// <summary>Reads and writes settings.json (JSONC: comments and trailing commas allowed).</summary>
+/// <summary>
+/// Reads and writes the JSON of settings.json (JSONC: comments and trailing commas allowed). A null anywhere means the
+/// default: it is dropped before the settings are read, like a key left out. The file itself is <see cref="SettingsDocument"/>.
+/// </summary>
 public static class SettingsStore
 {
-    public static SettingsResult Parse(string json, PolluxSettings? fallback = null)
+    private static readonly JsonDocumentOptions Jsonc = new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true };
+
+    public static SettingsResult Parse(string json)
     {
         try
         {
-            var settings = JsonSerializer.Deserialize(json, SettingsJsonContext.Default.PolluxSettings) ?? new PolluxSettings();
-            return new SettingsResult(Normalize(settings), null);
+            using var document = JsonDocument.Parse(json, Jsonc);
+            if (document.RootElement.ValueKind == JsonValueKind.Null) return new SettingsResult(new PolluxSettings(), null);
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer)) WriteWithoutNulls(writer, document.RootElement);
+            var settings = JsonSerializer.Deserialize(buffer.WrittenSpan, SettingsJsonContext.Default.PolluxSettings);
+            return new SettingsResult(settings ?? new PolluxSettings(), null);
         }
         catch (JsonException ex)
         {
-            return new SettingsResult(fallback ?? new PolluxSettings(), ex.Message);
+            return new SettingsResult(new PolluxSettings(), Describe(ex));
         }
     }
 
-    /// <summary>Replaces sections or lists written as null in the JSON with their defaults.</summary>
-    private static PolluxSettings Normalize(PolluxSettings s)
+    private static void WriteWithoutNulls(Utf8JsonWriter writer, JsonElement element)
     {
-        s.Appearance ??= new();
-        s.App ??= new();
-        s.Files ??= new();
-        s.Files.TrustedFolders ??= [];
-        s.Files.Columns ??= [];
-        s.Files.ColumnOrder ??= [];
-        s.Files.ColumnWidths ??= [];
-        s.Tabs ??= new();
-        s.Sidebar ??= new();
-        s.Recent ??= new();
-        s.Recent.Exclude ??= [];
-        s.StatusBar ??= new();
-        s.Terminal ??= new();
-        s.Integration ??= new();
-        s.Filter ??= new();
-        s.Search ??= new();
-        s.Search.IndexRoots ??= [];
-        s.Search.ExcludeNames ??= new SearchSettings().ExcludeNames;
-        s.Notes ??= new();
-        s.Downloads ??= new();
-        s.Updates ??= new();
-        s.Updates.IgnoredPackages ??= [];
-        s.Inbox ??= new();
-        s.Preview ??= new();
-        s.Copilot ??= new();
-        s.Copilot.PromptTemplates ??= [];
-        s.Copilot.GuardRules ??= new();
-        s.Copilot.GuardRules.BlockedCommands ??= [];
-        s.Copilot.GuardRules.AskCommands ??= [];
-        s.Copilot.GuardRules.ProtectedPaths ??= [];
-        s.Copilot.GuardRules.UntrustedPaths ??= [];
-        s.Clipboard ??= new();
-        s.Clipboard.ExcludeProcesses ??= [];
-        s.Snap ??= new();
-        s.Snap.Folder ??= "";
-        s.Snap.OcrLanguage ??= "";
-        s.Snap.GlobalHotkey ??= new SnapSettings().GlobalHotkey;
-        s.Files.OperationEngine ??= "pollux";
-        s.Appearance.UiFont ??= "Segoe UI Variable Text";
-        s.Appearance.MonoFont ??= "Cascadia Mono";
-        s.Files.DateFormat ??= "yyyy-MM-dd HH:mm";
-        return s;
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (property.Value.ValueKind == JsonValueKind.Null) continue;
+                    writer.WritePropertyName(property.Name);
+                    WriteWithoutNulls(writer, property.Value);
+                }
+
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in element.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Null) WriteWithoutNulls(writer, item);
+                }
+
+                writer.WriteEndArray();
+                break;
+            default:
+                element.WriteTo(writer);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// The reason and where: the line (counted from 1) for broken JSON, the path for a value of the wrong type, which is
+    /// found in the JSON without nulls, whose lines are not the file's.
+    /// </summary>
+    private static string Describe(JsonException ex)
+    {
+        var reason = ex.Message;
+        foreach (var marker in (string[])[" Path: ", " LineNumber: "])
+        {
+            var at = reason.IndexOf(marker, StringComparison.Ordinal);
+            if (at >= 0) reason = reason[..at];
+        }
+
+        return ex.Path is { } path ? $"{reason} ({path})"
+            : ex.LineNumber is { } line ? $"{reason} (line {line + 1})"
+            : reason;
     }
 
     public static string Serialize(PolluxSettings settings) =>
@@ -90,31 +101,6 @@ public static class SettingsStore
         }
 
         return node.ToJsonString();
-    }
-
-    public static SettingsResult Load(string file, PolluxSettings? fallback = null)
-    {
-        if (!File.Exists(file))
-        {
-            var defaults = new PolluxSettings();
-            Save(file, defaults);
-            return new SettingsResult(defaults, null);
-        }
-
-        try
-        {
-            return Parse(File.ReadAllText(file), fallback);
-        }
-        catch (IOException ex)
-        {
-            return new SettingsResult(fallback ?? new PolluxSettings(), ex.Message);
-        }
-    }
-
-    public static void Save(string file, PolluxSettings settings)
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        AtomicFile.WriteAllText(file, Serialize(settings));
     }
 }
 

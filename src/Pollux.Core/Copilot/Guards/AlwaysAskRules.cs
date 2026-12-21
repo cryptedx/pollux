@@ -123,7 +123,7 @@ internal static partial class AlwaysAskRules
             _ => false,
         };
 
-        return lists || args.Prepend(c.RawName).Any(a => IsEnvDrive(a) || NamesEnvironmentVariable(a));
+        return lists || args.Prepend(c.RawName).Concat(c.Redirects.Select(r => r.Target)).Any(a => IsEnvDrive(a) || NamesEnvironmentVariable(a));
     }
 
     /// <summary>A path on PowerShell's env: drive (<c>env:</c>, <c>Env:\GH_TOKEN</c>, <c>-Path:env:X</c>).</summary>

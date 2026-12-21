@@ -1,28 +1,15 @@
 namespace Pollux.Core.Copilot.Guards;
 
 /// <summary>
-/// Untrusted places (spec "Tainted Chat"): content read from them may carry instructions aimed at Copilot (prompt
-/// injection), so reading it makes the Chat a Tainted Chat. Patterns as in <see cref="PathPatterns"/>.
+/// What the Guard Rules count as untrusted besides the Untrusted Places and network locations of
+/// <see cref="Origins.Origin"/> (spec "Tainted Chat"): archives, whose content comes from elsewhere wherever they lie,
+/// and the user's <c>copilot.guardRules.untrustedPaths</c>. Patterns as in <see cref="PathPatterns"/>.
 /// </summary>
 public sealed class UntrustedSources
 {
-    /// <summary>
-    /// Downloads, the Inbox (the Desktop), Temp folders, the browser/Outlook download cache, the OneDrive folders
-    /// (personal and business: others can share or sync files into them) and archives. Network locations (UNC paths,
-    /// mapped network drives) and further cloud-sync roots (SharePoint libraries) are recognised by the Guard Rules
-    /// themselves (<see cref="IRemotePlaces"/>).
-    /// </summary>
+    /// <summary>Archives, and every path inside an archive-named folder.</summary>
     public static IReadOnlyList<string> Defaults { get; } =
     [
-        @"~\Downloads",
-        @"~\Desktop",
-        @"%TEMP%\",
-        @"%LOCALAPPDATA%\Temp",
-        @"%SystemRoot%\Temp",
-        @"%LOCALAPPDATA%\Microsoft\Windows\INetCache",
-        @"%OneDrive%\",
-        @"%OneDriveCommercial%\",
-        @"%OneDriveConsumer%\",
         "*.zip",
         "*.7z",
         "*.rar",

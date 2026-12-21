@@ -1,3 +1,5 @@
+using Pollux.Core.Navigation;
+
 namespace Pollux.Core.Session;
 
 /// <summary>The pure part of opening a window: which <see cref="WindowSession"/> it starts from.</summary>
@@ -7,7 +9,10 @@ public static class WindowSessions
     /// <param name="restoreWindows">The "restore windows" setting.</param>
     /// <param name="saved">Saved windows from the last run (a restored one is returned as-is, not copied).</param>
     /// <param name="openWindows">Windows already open; the next saved one is restored.</param>
-    /// <param name="navigateTo">Folder, or file whose folder is shown; replaces a fresh window's tabs, is prepended to a restored one's.</param>
+    /// <param name="navigateTo">
+    /// Folder, Virtual Location or Recycle Bin, or a file whose folder is shown; replaces a fresh window's tabs, is
+    /// prepended to a restored one's.
+    /// </param>
     public static WindowSession ForNewWindow(
         bool restore, bool restoreWindows, IReadOnlyList<WindowSession> saved, int openWindows,
         bool dualPaneOnStart, string? navigateTo, Func<string, bool> dirExists)
@@ -32,7 +37,8 @@ public static class WindowSessions
 
         if (navigateTo is not null)
         {
-            var dir = dirExists(navigateTo) ? navigateTo : Path.GetDirectoryName(navigateTo)!;
+            // Home, the Recycle Bin and Virtual Locations open as they are; only a path that is no folder shows its parent.
+            var dir = dirExists(navigateTo) || Locations.Classify(navigateTo) != LocationKind.Folder ? navigateTo : Path.GetDirectoryName(navigateTo)!;
             var tabs = session.Panes[session.ActivePane].Tabs;
             // A fresh window opened for a folder shows just that folder; a restored one keeps its tabs.
             if (!restored) tabs.Clear();

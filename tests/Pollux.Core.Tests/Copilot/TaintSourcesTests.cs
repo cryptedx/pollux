@@ -1,5 +1,6 @@
 using Pollux.Core.Copilot.Guards;
 using Pollux.Core.Settings;
+using Pollux.Core.Tests.Origins;
 
 namespace Pollux.Core.Tests.Copilot;
 
@@ -19,7 +20,7 @@ public sealed class TaintSourcesTests
     private static readonly GuardContext Context = new(@"C:\repos\app", false, name => Env.TryGetValue(name, out var v) ? v : null);
 
     private static string? Taint(ToolRequest request, GuardRuleSettings? settings = null) =>
-        new GuardRules(settings).Taint(request, Context);
+        new GuardRules(settings, origin: new FakeMachine(Env).Origin).Taint(request, Context);
 
     [TestMethod]
     public void ReadingAFileFromDownloadsTaints()
@@ -28,6 +29,18 @@ public sealed class TaintSourcesTests
 
         Assert.IsNotNull(reason);
         StringAssert.Contains(reason, "Downloads");
+    }
+
+    [TestMethod]
+    [DataRow(@"D:\Downloads\invoice.txt")]
+    [DataRow(@"Get-Content D:\Downloads\invoice.txt")]
+    public void ReadingFromADownloadsFolderMovedElsewhereTaints(string pathOrCommand)
+    {
+        var machine = new FakeMachine(Env);
+        machine.Folders[Core.Origins.KnownFolder.Downloads] = @"D:\Downloads";
+        var request = pathOrCommand.StartsWith("Get-", StringComparison.Ordinal) ? ToolRequest.Shell(pathOrCommand) : ToolRequest.Read(pathOrCommand);
+
+        StringAssert.Contains(new GuardRules(origin: machine.Origin).Taint(request, Context), "Downloads");
     }
 
     [TestMethod]

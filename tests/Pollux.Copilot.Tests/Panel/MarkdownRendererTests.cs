@@ -38,6 +38,16 @@ public sealed class MarkdownRendererTests
     }
 
     [TestMethod]
+    public void LinkShowsItsDestinationOnHover()
+    {
+        // Audit run-1: the anchor has no href, so a model-written [label](url) hid where a click would go.
+        var html = Render("[docs](https://example.com/a?b=1&c=2)");
+
+        StringAssert.Contains(html, "data-href=\"https://example.com/a?b=1&amp;c=2\"");
+        StringAssert.Contains(html, "title=\"https://example.com/a?b=1&amp;c=2\"");
+    }
+
+    [TestMethod]
     public void NulInsideCodeSpanIsDropped() =>
         Assert.AreEqual("<p><code>ab</code></p>", Render("`a\u0000b`"));
 

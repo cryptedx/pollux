@@ -5,9 +5,21 @@ namespace Pollux.Core.Copilot.Guards;
 /// <summary>One simple command inside a command line: the command word (alias-resolved, lower case) and its arguments.</summary>
 public sealed record SimpleCommand(string Name, IReadOnlyList<string> Arguments, string RawName)
 {
+    /// <summary>The files redirects read or write (<c>&gt;x</c>, <c>2&gt;&gt;x</c>, <c>&lt;x</c>); they are not among <see cref="Arguments"/>.</summary>
+    public IReadOnlyList<ShellRedirect> Redirects { get; init; } = [];
+
+    /// <summary>
+    /// A redirect sign was escaped (<c>rg a-\&gt;b</c>, <c>^&gt;</c>), so one shell reads plain text where another reads a
+    /// redirect: what follows it is both in <see cref="Redirects"/> and in <see cref="Arguments"/>.
+    /// </summary>
+    public bool HasEscapedRedirect { get; init; }
+
     public bool HasArgument(string argument) =>
         Arguments.Any(a => a.Equals(argument, StringComparison.OrdinalIgnoreCase));
 }
+
+/// <summary>A redirect to or from a file. <see cref="Writes"/> is false for <c>&lt;</c>.</summary>
+public sealed record ShellRedirect(string Target, bool Writes);
 
 /// <summary>
 /// A statement: what runs between sequential separators (<c>;</c>, newline, <c>&amp;&amp;</c>, <c>||</c>, <c>&amp;</c>).
@@ -55,14 +67,56 @@ public static class ShellParser
     /// <summary>
     /// Splits a command line into statements, unwrapping nested shells into further statements.
     /// <paramref name="incomplete"/> is true when something could not be unwrapped: nesting deeper than the parser
-    /// follows, or an encoded command that does not decode. The statements then do not show everything that would run.
+    /// follows, an encoded command that does not decode, or a quote shells read differently. The statements then do not show everything that would run.
     /// </summary>
     public static IReadOnlyList<ShellStatement> Parse(string commandLine, out bool incomplete)
     {
         var result = new List<ShellStatement>();
         incomplete = false;
-        Parse(commandLine, result, 0, ref incomplete);
+        ParseReadings(commandLine, result, 0, ref incomplete);
         return result;
+    }
+
+    /// <summary>
+    /// <c>&gt;|</c> and <c>&amp;&gt;</c> mean different things: a redirect in POSIX shells, but in cmd a pipe after an escaped
+    /// <c>^&gt;</c> and a separator before a redirect. The shell is not known, so both readings are judged.
+    /// </summary>
+    private static void ParseReadings(string commandLine, List<ShellStatement> result, int depth, ref bool incomplete)
+    {
+        incomplete |= HasDoubtfulQuote(commandLine);
+        Parse(commandLine, result, depth, ref incomplete);
+        var redirects = commandLine.Replace(">|", ">", StringComparison.Ordinal).Replace("&>", ">", StringComparison.Ordinal);
+        if (redirects.Length != commandLine.Length)
+        {
+            Parse(redirects, result, depth, ref incomplete);
+        }
+    }
+
+    /// <summary>
+    /// A quote that never closes, or an apostrophe inside a word (<c>don't</c>): plain text in cmd, a quote elsewhere, so
+    /// redirects and commands behind it may only look quoted.
+    /// </summary>
+    private static bool HasDoubtfulQuote(string text)
+    {
+        var quote = '\0';
+        for (var i = 0; i < text.Length; i++)
+        {
+            var c = text[i];
+            if (quote != '\0')
+            {
+                quote = c == quote ? '\0' : quote;
+            }
+            else if (c == '\'' && i > 0 && char.IsLetterOrDigit(text[i - 1]))
+            {
+                return true;
+            }
+            else if (c is '\'' or '"')
+            {
+                quote = c;
+            }
+        }
+
+        return quote != '\0';
     }
 
     private static void Parse(string commandLine, List<ShellStatement> result, int depth, ref bool incomplete)
@@ -73,8 +127,7 @@ public static class ShellParser
             var commands = new List<SimpleCommand>();
             foreach (var part in SplitCommands(statementText, ref connected))
             {
-                var tokens = Tokenize(part);
-                var command = ToCommand(tokens);
+                var command = ToCommand(part);
                 if (command is null)
                 {
                     continue;
@@ -85,7 +138,7 @@ public static class ShellParser
                 {
                     if (depth < MaxDepth)
                     {
-                        Parse(nested, result, depth + 1, ref incomplete);
+                        ParseReadings(nested, result, depth + 1, ref incomplete);
                     }
                     else
                     {
@@ -220,8 +273,9 @@ public static class ShellParser
             && fullName.StartsWith(name, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static SimpleCommand? ToCommand(List<string> tokens)
+    private static SimpleCommand? ToCommand(string text)
     {
+        var (tokens, redirects, escaped) = Split(text);
         var i = 0;
         while (i < tokens.Count && (tokens[i].Length == 0 || IsAssignment(tokens[i]) || Prefixes.Contains(tokens[i])))
         {
@@ -231,11 +285,17 @@ public static class ShellParser
         if (i >= tokens.Count)
         {
             // A bare "env" (with only assignments) lists the environment: it is a command of its own.
-            return tokens.Any(t => t.Equals("env", StringComparison.OrdinalIgnoreCase)) ? new SimpleCommand("env", [], "env") : null;
+            if (tokens.Any(t => t.Equals("env", StringComparison.OrdinalIgnoreCase)))
+            {
+                return new SimpleCommand("env", [], "env") { Redirects = redirects, HasEscapedRedirect = escaped };
+            }
+
+            // Only redirects are left: (Get-Date) >file, exec >file.
+            return redirects.Count > 0 ? new SimpleCommand("", [], "") { Redirects = redirects, HasEscapedRedirect = escaped } : null;
         }
 
         var raw = tokens[i];
-        return new SimpleCommand(Canonical(raw), tokens.Skip(i + 1).ToList(), raw);
+        return new SimpleCommand(Canonical(raw), tokens.Skip(i + 1).ToList(), raw) { Redirects = redirects, HasEscapedRedirect = escaped };
     }
 
     private static bool IsAssignment(string token)
@@ -293,7 +353,7 @@ public static class ShellParser
             }
 
             var isSeparator = c is ';' or '\n' or '\r'
-                || (c == '&' && !(i > 0 && text[i - 1] is '>' or '<') && !(i + 1 < text.Length && text[i + 1] == '>'))
+                || (c == '&' && !(i > 0 && text[i - 1] is '>' or '<' && !(i > 1 && text[i - 2] is '^' or '\\')))
                 || (c == '|' && i + 1 < text.Length && text[i + 1] == '|');
             if (isSeparator)
             {
@@ -367,15 +427,89 @@ public static class ShellParser
         return parts;
     }
 
-    /// <summary>Splits on whitespace outside quotes, removes the quotes and cmd's ^ escapes.</summary>
+    /// <summary>The words of a command line and the files its redirects name, without quotes and cmd's ^ escapes.</summary>
     public static List<string> Tokenize(string text)
     {
-        var tokens = new List<string>();
-        var sb = new StringBuilder();
-        var inToken = false;
-        char quote = '\0';
-        foreach (var c in text)
+        var (words, redirects, _) = Split(text);
+        return [.. words, .. redirects.Select(r => r.Target)];
+    }
+
+    /// <summary>
+    /// Splits on whitespace outside quotes, removes the quotes and cmd's ^ escapes, and takes every unquoted redirect out
+    /// of the words, wherever it stands and with or without spaces (<c>echo x&gt;a 2&gt; b</c> is <c>echo x</c> with the
+    /// targets <c>a</c> and <c>b</c>): no redirect hides another one, the command word or an argument (SECURITY.md S-21).
+    /// </summary>
+    private static (List<string> Words, List<ShellRedirect> Redirects, bool Escaped) Split(string text)
+    {
+        var words = new List<string>();
+        var redirects = new List<ShellRedirect>();
+        var escaped = false;
+        var i = 0;
+        while (i < text.Length)
         {
+            if (char.IsWhiteSpace(text[i]))
+            {
+                i++;
+                continue;
+            }
+
+            if (text[i] is not ('>' or '<'))
+            {
+                var start = i;
+                var word = ReadWord(text, ref i);
+                var isStream = i < text.Length && text[i] is '>' or '<' && text.AsSpan(start, i - start).TrimStart(StreamPrefix).IsEmpty;
+                if (!isStream)
+                {
+                    words.Add(word); // otherwise the 2 of 2>file
+                }
+
+                continue;
+            }
+
+            var from = i;
+            while (i < text.Length && text[i] is '>' or '<')
+            {
+                i++;
+            }
+
+            var op = text[from..i];
+            var ampersand = i < text.Length && text[i] == '&';
+            if (ampersand)
+            {
+                i++;
+            }
+
+            while (i < text.Length && char.IsWhiteSpace(text[i]))
+            {
+                i++;
+            }
+
+            var target = ReadWord(text, ref i);
+            if (from > 0 && text[from - 1] is '^' or '\\')
+            {
+                escaped = true;
+                words.Add(target); // cmd's ^> and POSIX \> are plain text, so what follows may be an argument too
+            }
+
+            target = target.TrimStart('=', ','); // cmd skips these like spaces
+            var joinsStreams = ampersand && target.All(ch => char.IsDigit(ch) || ch == '-'); // 2>&1, 2>&-
+            if (target.Length > 0 && !joinsStreams)
+            {
+                redirects.Add(new ShellRedirect(target, op.Contains('>', StringComparison.Ordinal)));
+            }
+        }
+
+        return (words, redirects, escaped);
+    }
+
+    /// <summary>Reads up to the next whitespace or redirect outside quotes.</summary>
+    private static string ReadWord(string text, ref int i)
+    {
+        var sb = new StringBuilder();
+        char quote = '\0';
+        for (; i < text.Length; i++)
+        {
+            var c = text[i];
             if (quote != '\0')
             {
                 if (c == quote)
@@ -386,43 +520,24 @@ public static class ShellParser
                 {
                     sb.Append(c);
                 }
-
-                continue;
             }
-
-            if (c is '\'' or '"')
+            else if (c is '\'' or '"')
             {
                 quote = c;
-                inToken = true;
-                continue;
             }
-
-            if (char.IsWhiteSpace(c))
+            else if (char.IsWhiteSpace(c) || c is '>' or '<')
             {
-                if (inToken)
-                {
-                    tokens.Add(sb.ToString());
-                    sb.Clear();
-                    inToken = false;
-                }
-
-                continue;
+                break;
             }
-
-            if (c == '^')
+            else if (c != '^')
             {
-                continue;
+                sb.Append(c);
             }
-
-            sb.Append(c);
-            inToken = true;
         }
 
-        if (inToken)
-        {
-            tokens.Add(sb.ToString());
-        }
-
-        return tokens;
+        return sb.ToString();
     }
+
+    /// <summary>What may stand before a redirect without being a word: a stream number, <c>*</c> or <c>&amp;</c>.</summary>
+    private const string StreamPrefix = "0123456789*&";
 }

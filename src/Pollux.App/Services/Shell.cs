@@ -87,6 +87,36 @@ internal static unsafe class Shell
     /// <summary>Plans and executes <paramref name="intent"/>; null when the tool started, else a message naming the tool.</summary>
     public static string? Launch(LaunchIntent intent) => Execute(LaunchPlanner.Plan(intent, LaunchContext));
 
+    /// <summary>
+    /// Plans and runs <paramref name="intent"/> and blocks until it ends (call off the UI thread): the exit code, or null with <paramref name="error"/>
+    /// naming why it did not start (e.g. elevation cancelled).
+    /// </summary>
+    public static (int? ExitCode, string? Error) LaunchAndWait(LaunchIntent intent)
+    {
+        if (LaunchPlanner.Plan(intent, LaunchContext) is not LaunchPlan.Run run) return (null, ((LaunchPlan.Missing)LaunchPlanner.Plan(intent, LaunchContext)).Message);
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(run.Executable, run.Arguments)
+            {
+                UseShellExecute = !run.Hidden,
+                CreateNoWindow = run.Hidden,
+                WorkingDirectory = run.WorkingDirectory,
+                Verb = run.Elevated ? "runas" : "",
+            });
+            if (p is null) return (null, $"Could not start {run.Tool}");
+            p.WaitForExit();
+            return (p.ExitCode, null);
+        }
+        catch (Win32Exception ex) when (run.Elevated && ex.NativeErrorCode == 1223)
+        {
+            return (null, "elevation cancelled");
+        }
+        catch (Win32Exception ex)
+        {
+            return (null, $"Could not start {run.Tool} ({run.Executable}): {ex.Message}");
+        }
+    }
+
     /// <summary>Executes a launch plan; which program runs, with what, and where is decided by the plan alone.</summary>
     public static string? Execute(LaunchPlan plan)
     {
@@ -142,34 +172,15 @@ internal static unsafe class Shell
 
     // ---- file operations (SHFileOperation: native progress/conflict dialogs, recycle bin, undo in Explorer) ----
 
-    /// <param name="renameOnCollision">Give an entry whose name exists in the target a new name instead of asking whether to replace it.</param>
-    public static bool Copy(nint hwnd, IReadOnlyList<string> sources, string targetDirectory, bool renameOnCollision = false) =>
-        Run(hwnd, Native.FO_COPY, sources, targetDirectory, (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR
-            | (renameOnCollision ? Native.FOF_RENAMEONCOLLISION : RenameOnCollisionIfSameFolder(sources, targetDirectory))));
-
     /// <summary>
-    /// Copies or moves <paramref name="sources"/> into <paramref name="targetDirectory"/>, giving an entry whose name is
-    /// taken there a new name (never replacing anything); <paramref name="renamed"/> lists those entries with their new
-    /// path (from the shell's name mappings), so the caller can report where each entry really went.
-    /// </summary>
-    public static bool CopyOrMoveRenamingOnCollision(nint hwnd, bool move, IReadOnlyList<string> sources, string targetDirectory, out IReadOnlyList<(string OldPath, string NewPath)> renamed) =>
-        Run(hwnd, move ? Native.FO_MOVE : Native.FO_COPY, sources, targetDirectory,
-            (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR | Native.FOF_RENAMEONCOLLISION | Native.FOF_WANTMAPPINGHANDLE), out renamed);
-
-    /// <param name="renameOnCollision">Give an entry whose name exists in the target a new name instead of asking whether to replace it.</param>
-    public static bool Move(nint hwnd, IReadOnlyList<string> sources, string targetDirectory, bool renameOnCollision = false) =>
-        Run(hwnd, Native.FO_MOVE, sources, targetDirectory, (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR
-            | (renameOnCollision ? Native.FOF_RENAMEONCOLLISION : 0)));
-
-    /// <summary>
-    /// <see cref="Copy(nint, IReadOnlyList{string}, string, bool)"/> (renaming only within the same folder) that also reports
-    /// the entries the shell gave a new name (<paramref name="renamed"/>), so undo knows what the copy created.
+    /// Copies with the shell's dialogs, giving a copy into its own folder a new name; <paramref name="renamed"/> lists the
+    /// entries the shell gave a new name, so undo knows what the copy created.
     /// </summary>
     public static bool Copy(nint hwnd, IReadOnlyList<string> sources, string targetDirectory, out IReadOnlyList<(string OldPath, string NewPath)> renamed) =>
         Run(hwnd, Native.FO_COPY, sources, targetDirectory, (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR | Native.FOF_WANTMAPPINGHANDLE
             | RenameOnCollisionIfSameFolder(sources, targetDirectory)), out renamed);
 
-    /// <summary><see cref="Move(nint, IReadOnlyList{string}, string, bool)"/> that also reports the entries the shell gave a new name.</summary>
+    /// <summary>Moves with the shell's dialogs; <paramref name="renamed"/> lists the entries the shell gave a new name.</summary>
     public static bool Move(nint hwnd, IReadOnlyList<string> sources, string targetDirectory, out IReadOnlyList<(string OldPath, string NewPath)> renamed) =>
         Run(hwnd, Native.FO_MOVE, sources, targetDirectory, (ushort)(Native.FOF_ALLOWUNDO | Native.FOF_NOCONFIRMMKDIR | Native.FOF_WANTMAPPINGHANDLE), out renamed);
 
@@ -239,16 +250,5 @@ internal static unsafe class Shell
         foreach (var p in paths) sb.Append(p).Append('\0');
         sb.Append('\0');
         return Marshal.StringToHGlobalUni(sb.ToString());
-    }
-
-    public static string UniqueName(string directory, string baseName, string extension = "")
-    {
-        var name = baseName + extension;
-        for (var i = 2; File.Exists(Path.Combine(directory, name)) || Directory.Exists(Path.Combine(directory, name)); i++)
-        {
-            name = $"{baseName} ({i}){extension}";
-        }
-
-        return name;
     }
 }

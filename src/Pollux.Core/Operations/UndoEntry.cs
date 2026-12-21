@@ -141,17 +141,7 @@ public sealed record UndoEntry(string Label, IReadOnlyList<UndoStep> Steps)
         var steps = new List<UndoStep>();
         foreach (var source in sources)
         {
-            var intended = Path.Combine(targetDirectory, Name(source));
-            var actual = intended;
-            foreach (var (oldPath, newPath) in renamed)
-            {
-                if (SamePath(oldPath, source) || SamePath(oldPath, intended))
-                {
-                    actual = newPath;
-                    break;
-                }
-            }
-
+            var actual = ShellTarget(source, targetDirectory, renamed);
             var isFile = target.FileExists(actual);
             if (existedBefore(actual) || !(isFile || target.DirectoryExists(actual))) continue;
             if (kind == TransferKind.Move)
@@ -167,6 +157,32 @@ public sealed record UndoEntry(string Label, IReadOnlyList<UndoStep> Steps)
         }
 
         return steps.Count == 0 ? null : new(Describe(kind, sources, targetDirectory), steps);
+    }
+
+    /// <summary>
+    /// Several entries as one (a sort into several folders): undo takes them back newest first, then removes
+    /// <paramref name="createdFolders"/> (outermost first, as made) while they are empty. Null when none did anything.
+    /// </summary>
+    public static UndoEntry? Combine(string label, IReadOnlyList<UndoEntry?> entries, IReadOnlyList<string> createdFolders)
+    {
+        ArgumentNullException.ThrowIfNull(entries);
+        ArgumentNullException.ThrowIfNull(createdFolders);
+        var steps = entries.Reverse().OfType<UndoEntry>().SelectMany(e => e.Steps).ToList();
+        if (steps.Count == 0) return null;
+        steps.AddRange(createdFolders.Reverse().Select(f => UndoStep.RemoveFolder(f, optional: true)));
+        return new(label, steps);
+    }
+
+    /// <summary>Where the shell put <paramref name="source"/>: its name in the target folder, or the new name it gave it (matched by source or intended target).</summary>
+    internal static string ShellTarget(string source, string targetDirectory, IReadOnlyList<(string OldPath, string NewPath)> renamed)
+    {
+        var intended = Path.Combine(targetDirectory, Name(source));
+        foreach (var (oldPath, newPath) in renamed)
+        {
+            if (SamePath(oldPath, source) || SamePath(oldPath, intended)) return newPath;
+        }
+
+        return intended;
     }
 
     internal static string Name(string path) => Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));

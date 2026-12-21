@@ -1,4 +1,6 @@
 using Pollux.Core.Copilot.Guards;
+using Pollux.Core.Origins;
+using Pollux.Core.Tests.Origins;
 
 namespace Pollux.Core.Tests.Copilot;
 
@@ -23,7 +25,18 @@ public sealed class TaintedChatExpansionTests
 
     private static GuardContext Context(bool tainted = false) => new(@"C:\repos\app", tainted, name => Env.TryGetValue(name, out var v) ? v : null);
 
-    private static string? Taint(ToolRequest request) => new GuardRules().Taint(request, Context());
+    /// <summary>The machine of <see cref="Env"/>, with drive N: mapped to a share and a SharePoint library synced below the profile.</summary>
+    private static Origin Machine()
+    {
+        var machine = new FakeMachine(Env);
+        machine.NetworkDrives.Add(@"N:\");
+        machine.Roots.Add(@"C:\Users\marko\Contoso\Team Site - Documents");
+        return machine.Origin;
+    }
+
+    private static GuardRules Rules(IFolderFiles? folders = null) => new(folders: folders, origin: Machine());
+
+    private static string? Taint(ToolRequest request) => Rules().Taint(request, Context());
 
     [TestMethod]
     [DataRow(@"\\fileserver\team\handover.md")]
@@ -85,7 +98,7 @@ public sealed class TaintedChatExpansionTests
     [DataRow(@"C:\repos\app\share\handover.md", "network")]
     public void ReadingThroughAJunctionIntoAnUntrustedPlaceTaints(string path, string expected)
     {
-        var reason = new GuardRules(folders: InboxToDownloads).Taint(ToolRequest.Read(path), Context());
+        var reason = Rules(InboxToDownloads).Taint(ToolRequest.Read(path), Context());
 
         Assert.IsNotNull(reason, path);
         StringAssert.Contains(reason, expected, StringComparison.OrdinalIgnoreCase);
@@ -95,52 +108,43 @@ public sealed class TaintedChatExpansionTests
     [DataRow(@"Get-Content inbox\invoice.txt")]
     [DataRow(@"type C:\repos\app\share\handover.md")]
     public void AShellCommandReadingThroughAJunctionIntoAnUntrustedPlaceTaints(string command) =>
-        Assert.IsNotNull(new GuardRules(folders: InboxToDownloads).Taint(ToolRequest.Shell(command), Context()), command);
+        Assert.IsNotNull(Rules(InboxToDownloads).Taint(ToolRequest.Shell(command), Context()), command);
 
     [TestMethod]
     public void AReadWhoseLinksCannotBeResolvedTaints()
     {
         var folders = new LinkedFolders([], @"C:\repos\app\loop");
 
-        StringAssert.Contains(new GuardRules(folders: folders).Taint(ToolRequest.Read(@"C:\repos\app\loop\x.txt"), Context()), "links");
+        StringAssert.Contains(Rules(folders).Taint(ToolRequest.Read(@"C:\repos\app\loop\x.txt"), Context()), "links");
     }
 
     [TestMethod]
     public void ReadingAnOrdinaryFileThroughLinkResolutionDoesNotTaint() =>
-        Assert.IsNull(new GuardRules(folders: InboxToDownloads).Taint(ToolRequest.Read(@"C:\repos\app\README.md"), Context()));
-
-    /// <summary>A machine with drive N: mapped to a share and a SharePoint library synced below the profile.</summary>
-    private sealed class Places : IRemotePlaces
-    {
-        public bool IsNetworkDrive(string path) => path.StartsWith("N:", StringComparison.OrdinalIgnoreCase);
-
-        public IReadOnlyList<string> SyncRoots() => [@"C:\Users\marko\Contoso\Team Site - Documents"];
-    }
+        Assert.IsNull(Rules(InboxToDownloads).Taint(ToolRequest.Read(@"C:\repos\app\README.md"), Context()));
 
     [TestMethod]
-    [DataRow(@"N:\team\handover.md", "network drive")]
-    [DataRow(@"C:\Users\marko\Contoso\Team Site - Documents\minutes.docx", "Team Site")]
+    [DataRow(@"N:\team\handover.md", "network drive N:")]
+    [DataRow(@"C:\Users\marko\Contoso\Team Site - Documents\minutes.docx", "cloud-synced folder")]
     public void ReadingFromAMappedNetworkDriveOrASyncedLibraryTaints(string path, string expected)
     {
-        var rules = new GuardRules(places: new Places());
-
-        StringAssert.Contains(rules.Taint(ToolRequest.Read(path), Context()), expected, StringComparison.OrdinalIgnoreCase);
-        Assert.IsNotNull(rules.Taint(ToolRequest.Shell($"Get-Content '{path}'"), Context()), "shell");
+        StringAssert.Contains(Taint(ToolRequest.Read(path)), expected, StringComparison.OrdinalIgnoreCase);
+        Assert.IsNotNull(Taint(ToolRequest.Shell($"Get-Content '{path}'")), "shell");
     }
 
     [TestMethod]
-    public void ReadingThroughAJunctionOntoAMappedNetworkDriveTaints()
+    public void ReadingThroughAJunctionOntoAMappedNetworkDriveTaints() =>
+        Assert.IsNotNull(Rules(new LinkedFolders(new() { [@"C:\repos\app\docs"] = @"N:\team" })).Taint(ToolRequest.Read(@"C:\repos\app\docs\handover.md"), Context()));
+
+    [TestMethod]
+    public void OnlyThePlaceTaintsNotTheMarkOfTheWeb()
     {
-        var rules = new GuardRules(folders: new LinkedFolders(new() { [@"C:\repos\app\docs"] = @"N:\team" }), places: new Places());
+        // Product decision (GLOSSARY "Tainted Chat"): a downloaded file copied into the Working Folder keeps its mark but does not taint.
+        var machine = new FakeMachine(Env);
+        machine.Zones[@"C:\repos\app\setup.ps1"] = ZoneMark.Of("[ZoneTransfer]\r\nZoneId=3\r\n");
 
-        Assert.IsNotNull(rules.Taint(ToolRequest.Read(@"C:\repos\app\docs\handover.md"), Context()));
+        Assert.IsNull(new GuardRules(origin: machine.Origin).Taint(ToolRequest.Read(@"C:\repos\app\setup.ps1"), Context()));
+        Assert.IsEmpty(machine.ZoneReads, "taint is judged without opening the file");
     }
-
-    [TestMethod]
-    [DataRow(@"C:\Users\marko\Contoso\notes.txt")]
-    [DataRow(@"D:\work\notes.txt")]
-    public void ReadingNextToTheseRemotePlacesDoesNotTaint(string path) =>
-        Assert.IsNull(new GuardRules(places: new Places()).Taint(ToolRequest.Read(path), Context()), path);
 
     [TestMethod]
     public void ATaintedChatAsksBeforeAToolWithoutPathArguments()
@@ -173,7 +177,7 @@ public sealed class TaintedChatExpansionTests
     [TestMethod]
     public void ATaintedChatStillReadsAndSearchesFreely()
     {
-        var rules = new GuardRules(folders: new LinkedFolders([]));
+        var rules = Rules(new LinkedFolders([]));
         var tainted = Context(tainted: true);
 
         Assert.AreEqual(GuardDecision.Allow, rules.Evaluate(ToolRequest.Read(@"C:\repos\app\README.md"), tainted).Decision, "read");
@@ -185,13 +189,5 @@ public sealed class TaintedChatExpansionTests
     {
         Assert.AreEqual(GuardDecision.Allow, new GuardRules().Evaluate(ToolRequest.Other(), Context()).Decision, "other");
         Assert.AreEqual(GuardDecision.Allow, new GuardRules().Evaluate(ToolRequest.Navigate(@"C:\repos\app"), Context()).Decision, "navigate");
-    }
-
-    [TestMethod]
-    public void WithoutOneDriveNothingBelowTheProfileTaints()
-    {
-        var noOneDrive = new GuardContext(@"C:\repos\app", false, name => name.StartsWith("OneDrive", StringComparison.OrdinalIgnoreCase) ? null : Env.GetValueOrDefault(name));
-
-        Assert.IsNull(new GuardRules().Taint(ToolRequest.Read(@"C:\Users\marko\Documents\plan.txt"), noOneDrive));
     }
 }

@@ -1,4 +1,5 @@
 using System.Text;
+using Pollux.Core.Files;
 using Pollux.Core.Navigation;
 
 namespace Pollux.Core.Git;
@@ -41,16 +42,18 @@ public sealed record GitGateResult(GitGateMode Mode, string? RepoRoot, string? B
 }
 
 /// <summary>
-/// Decides per folder whether git may run (SECURITY.md S-01, S-05; ADR 0006). It finds the repository root,
+/// Decides per folder whether git may run (SECURITY.md S-01, S-05, S-32; ADR 0006). It finds the repository root,
 /// resolves <c>.git</c> files, refuses <c>gitdir</c> targets on UNC paths or network drives without touching them,
-/// and matches Trusted Folders (including their subfolders) after canonicalisation. Network locations never count
-/// as Trusted Folders. The gate itself only reads small local files; it never starts a process.
+/// and matches Trusted Folders (including their subfolders) by where Links really point, so a junction in a Trusted
+/// Folder that leads into Downloads is Downloads. Network locations never count as Trusted Folders. The gate itself
+/// only reads small local files; it never starts a process.
 /// </summary>
 public sealed class GitGate
 {
     private const int MaxSmallFile = 4096;
     private const int MaxConfigFile = 1024 * 1024;
 
+    /// <summary>The Trusted Folders where they really point (<see cref="Real"/>); one whose Links cannot be resolved is left out.</summary>
     private readonly List<string> _trusted;
     private readonly bool _gitStatusEnabled;
     private readonly Func<string, bool> _isNetworkDrive;
@@ -65,7 +68,7 @@ public sealed class GitGate
     {
         _isNetworkDrive = isNetworkDrive ?? IsOnNetworkDrive;
         _gitStatusEnabled = gitStatusEnabled;
-        _trusted = Sanitize(trustedFolders, _isNetworkDrive);
+        _trusted = RealFolders(Sanitize(trustedFolders, _isNetworkDrive), _isNetworkDrive);
     }
 
     /// <summary>The verdict for <paramref name="folder"/>: run git status at the repository root, show only the branch, or nothing.</summary>
@@ -102,12 +105,12 @@ public sealed class GitGate
         return GitGateResult.None;
     }
 
-    /// <summary>Whether <paramref name="folder"/> is a Trusted Folder or lies below one. Network locations never are.</summary>
-    public bool IsTrusted(string folder)
-    {
-        if (Canonical(folder, _isNetworkDrive) is not { } path) return false;
-        return _trusted.Exists(root => IsSameOrUnder(path, root));
-    }
+    /// <summary>
+    /// Whether <paramref name="folder"/> is a Trusted Folder or lies below one, judged by where its Links really point.
+    /// Network locations never are, nor is a folder whose Links cannot be resolved (fail closed).
+    /// </summary>
+    public bool IsTrusted(string folder) =>
+        Canonical(folder, _isNetworkDrive) is { } path && Real(path, _isNetworkDrive) is { } real && _trusted.Exists(root => IsSameOrUnder(real, root));
 
     /// <summary>
     /// The entries that can be Trusted Folders, canonicalised and without duplicates: UNC paths, network drives,
@@ -128,17 +131,28 @@ public sealed class GitGate
 
     /// <summary>
     /// The Trusted Folders after the path bar's "Trust this folder" on <paramref name="folder"/> (the repository root):
-    /// sanitized, with the folder added unless an existing entry already covers it. Null when the folder is a
-    /// network location, which can never be trusted.
+    /// sanitized, with the folder added as written unless an existing entry already covers where it really points.
+    /// Null when the folder is a network location (also through a Link) or its Links cannot be resolved: it can never
+    /// be trusted.
     /// </summary>
     public static List<string>? AddTrustedFolder(IEnumerable<string> trustedFolders, string folder, Func<string, bool>? isNetworkDrive = null)
     {
         var isNetwork = isNetworkDrive ?? IsOnNetworkDrive;
-        if (Canonical(folder, isNetwork) is not { } path) return null;
+        if (Canonical(folder, isNetwork) is not { } path || Real(path, isNetwork) is not { } real) return null;
         var result = Sanitize(trustedFolders, isNetwork);
-        if (!result.Exists(root => IsSameOrUnder(path, root))) result.Add(path);
+        if (!RealFolders(result, isNetwork).Exists(root => IsSameOrUnder(real, root))) result.Add(path);
         return result;
     }
+
+    /// <summary>
+    /// Where a canonical local path really points, every Link in it resolved (<see cref="Links.Resolve(string)"/>);
+    /// null when its Links cannot be resolved or lead to a network location.
+    /// </summary>
+    private static string? Real(string path, Func<string, bool> isNetworkDrive) =>
+        Links.Resolve(path) is { } resolved ? Canonical(resolved, isNetworkDrive) : null;
+
+    private static List<string> RealFolders(List<string> folders, Func<string, bool> isNetworkDrive) =>
+        [.. folders.Select(f => Real(f, isNetworkDrive)).OfType<string>()];
 
     /// <summary>True for UNC-style paths in any spelling (<c>\\server</c>, <c>//server</c>, <c>\\?\UNC\</c>, <c>\??\UNC\</c>, device paths).</summary>
     public static bool IsUncLike(string path)
@@ -191,14 +205,12 @@ public sealed class GitGate
         }
     }
 
-    /// <summary>Whether a symbolic link at <paramref name="path"/> points to a network location (the target is read, never followed).</summary>
-    private bool LinksToNetwork(string path, FileAttributes attributes)
-    {
-        if (!attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
-        FileSystemInfo info = attributes.HasFlag(FileAttributes.Directory) ? new DirectoryInfo(path) : new FileInfo(path);
-        if (info.LinkTarget is not { } target) return false;
-        return !IsLocalTarget(Path.GetDirectoryName(path)!, target, out _);
-    }
+    /// <summary>
+    /// Whether a Link at <paramref name="path"/> points to a network location (the target is read, never followed); a
+    /// Link whose target cannot be read counts as one.
+    /// </summary>
+    private bool LinksToNetwork(string path, FileAttributes attributes) =>
+        Links.Classify(path, attributes) is { } link && (link.Target is not { } target || !IsLocalTarget(Path.GetDirectoryName(path)!, target, out _));
 
     /// <summary>Resolves <paramref name="target"/> against <paramref name="baseDir"/>; false (without touching it) when it is not local.</summary>
     private bool IsLocalTarget(string baseDir, string target, out string resolved)
@@ -263,7 +275,9 @@ public sealed class GitGate
             objectFormat = GitConfigScan.ObjectFormat(text) ?? objectFormat;
         }
 
-        return null;
+        // An alternates file lists further object stores git reads from, possibly on a network share.
+        var alternates = Path.Combine(commonDir, "objects", "info", "alternates");
+        return TryGetAttributes(alternates, out _) ? "objects/info/alternates" : null;
     }
 
     /// <summary>A whole config file up to <see cref="MaxConfigFile"/>; a larger one is refused rather than scanned in part.</summary>

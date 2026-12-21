@@ -1,4 +1,5 @@
 using Pollux.Core.Copilot.Guards;
+using Pollux.Core.Tests.Origins;
 
 namespace Pollux.Core.Tests.Copilot;
 
@@ -137,7 +138,8 @@ public sealed class GuardRulesPathCanonicalisationTests
     [DataRow("file://localhost/C$/Users/marko/Downloads/invoice.txt")]
     public void DevicePrefixedAndAdminSharePathsToAnUntrustedPlaceTaint(string path)
     {
-        Assert.IsNotNull(new GuardRules().Taint(ToolRequest.Read(path), Context), $"read {path}");
-        Assert.IsNotNull(new GuardRules().Taint(ToolRequest.Shell($"Get-Content '{path}'"), Context), $"shell {path}");
+        var rules = new GuardRules(origin: new FakeMachine(Env).Origin);
+        Assert.IsNotNull(rules.Taint(ToolRequest.Read(path), Context), $"read {path}");
+        Assert.IsNotNull(rules.Taint(ToolRequest.Shell($"Get-Content '{path}'"), Context), $"shell {path}");
     }
 }

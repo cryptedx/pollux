@@ -49,9 +49,7 @@ public sealed partial class PaneView
             return;
         }
 
-        var s = Settings.Files;
-        (s.SortBy, s.SortDescending) = EffectiveViews.NextSort(s.SortBy, s.SortDescending, column);
-        _host.Services.SaveSettings();
+        _host.Services.UpdateSettings(s => (s.Files.SortBy, s.Files.SortDescending) = EffectiveViews.NextSort(s.Files.SortBy, s.Files.SortDescending, column));
     }
 
     /// <summary>Next grouping (None, Type, Modified date); returns the one now shown.</summary>
@@ -64,10 +62,8 @@ public sealed partial class PaneView
             return next;
         }
 
-        var s = Settings.Files;
-        s.GroupBy = EntryGrouping.Next(s.GroupBy);
-        _host.Services.SaveSettings();
-        return s.GroupBy;
+        _host.Services.UpdateSettings(s => s.Files.GroupBy = EntryGrouping.Next(s.Files.GroupBy));
+        return Settings.Files.GroupBy;
     }
 
     /// <summary>View: Reset View for This Folder. The folder follows an ancestor applied to subfolders or the settings again.</summary>
@@ -96,7 +92,7 @@ public sealed partial class PaneView
 
         if (!EffectiveViews.CanApplyToSubfolders(Tab.Kind))
         {
-            _host.ShowToast(Core.Navigation.LocationCommands.Unavailable);
+            _host.ShowToast(Core.Commands.CommandGate.Unavailable);
             return;
         }
 

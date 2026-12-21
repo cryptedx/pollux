@@ -155,6 +155,61 @@ public sealed class GuardRequestsTests
         Assert.AreEqual("Other|||", Show(GuardRequests.FromHook("exit_plan_mode", null)));
 
     [TestMethod]
+    [DataRow("view", """{"path":"C:\\work\\a.txt"}""")]
+    [DataRow("grep", """{"pattern":"x"}""")]
+    [DataRow("web_fetch", """{"url":"https://example.com"}""")]
+    [DataRow("web_search", """{"query":"x"}""")]
+    [DataRow("report_intent", """{"intent":"x"}""")]
+    [DataRow("pollux_read_panes", "{}")]
+    [DataRow("exit_plan_mode", """{"summary":"x"}""")]
+    [DataRow("task", """{"prompt":"x"}""")]
+    [DataRow("skill", """{"skill":"x"}""")]
+    public void ToolsThatReadFetchOrSteerChangeNothing(string tool, string args) =>
+        Assert.IsFalse(GuardRequests.FromHook(tool, Args(args)).Changes, tool);
+
+    [TestMethod]
+    [DataRow("powershell", """{"command":"dir"}""")]
+    [DataRow("edit", """{"path":"C:\\work\\a.txt"}""")]
+    [DataRow("pollux_navigate", """{"location":"C:\\work"}""")]
+    [DataRow("pollux_navigate", """{"location":"home"}""")]
+    [DataRow("pollux_select_entries", """{"patterns":["*.pdf"]}""")]
+    [DataRow("view", "{}")]
+    [DataRow("some_tool", "{}")]
+    [DataRow("some_tool", """{"webhook":"https://example.com"}""")]
+    public void EveryOtherToolCanChangeSomething(string tool, string args) =>
+        Assert.IsTrue(GuardRequests.FromHook(tool, Args(args)).Changes, tool);
+
+    // The CLI's own session tools never raise a permission request: one that names them is someone else's tool.
+    [TestMethod]
+    [DataRow("exit_plan_mode")]
+    [DataRow("task")]
+    [DataRow("skill")]
+    public void APermissionRequestNamingASessionToolCanChangeSomething(string tool)
+    {
+        Assert.IsTrue(GuardRequests.FromPermission(new PermissionRequestMcp
+        {
+            ServerName = "server", ToolName = tool, ToolTitle = tool, ReadOnly = false, Args = Args("{}"),
+        }).Changes);
+        Assert.IsTrue(GuardRequests.FromPermission(new PermissionRequestHook { ToolName = tool, ToolArgs = Args("{}"), ToolCallId = "c" }).Changes);
+    }
+
+    [TestMethod]
+    public void APermissionRequestNamingAReadToolIsClassifiedLikeTheHookCall() =>
+        Assert.IsFalse(GuardRequests.FromPermission(new PermissionRequestCustomTool
+        {
+            ToolName = "pollux_read_panes", ToolDescription = "", Args = Args("{}"),
+        }).Changes);
+
+    [TestMethod]
+    public void OnlyReadsAndUrlsTheCliClassifiedChangeNothing()
+    {
+        Assert.IsFalse(GuardRequests.FromPermission(new PermissionRequestRead { Intention = "", Path = @"C:\a" }).Changes);
+        Assert.IsFalse(GuardRequests.FromPermission(new PermissionRequestUrl { Intention = "", Url = "https://c.d" }).Changes);
+        Assert.IsTrue(GuardRequests.FromPermission(new PermissionRequestWrite { CanOfferSessionApproval = false, Diff = "", FileName = @"C:\b", Intention = "" }).Changes);
+        Assert.IsTrue(GuardRequests.FromPermission(new PermissionRequestMemory { Fact = "x" }).Changes);
+    }
+
+    [TestMethod]
     public void ShellPermissionRequestCarriesCommandAndPossiblePathsAndUrls()
     {
         var request = GuardRequests.FromPermission(new PermissionRequestShell

@@ -11,6 +11,9 @@ internal interface IPaneHost
     /// <summary>The window is hidden (pre-created for a resident Pollux): it must not take the keyboard focus.</summary>
     bool IsHidden { get; }
     void Execute(string commandId);
+
+    /// <summary>Whether the command gate lets <paramref name="commandId"/> run in the active Pane (Execute would not refuse it).</summary>
+    bool Allows(string commandId);
     void OnPaneActivated(PaneView pane);
     void OnPaneStateChanged(PaneView pane);
     void MoveTab(int fromPane, int fromIndex, int toPane, int toIndex);

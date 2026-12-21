@@ -49,29 +49,10 @@ public sealed class SearchIndex
 
     private static void Crawl(string root, HashSet<string> exclude, List<IndexEntry> into, CancellationToken ct)
     {
-        var stack = new Stack<string>();
-        stack.Push(root);
-        while (stack.Count > 0)
+        // Links (junctions, symlinks) are indexed but not entered: no cycles, no duplicate trees.
+        foreach (var (e, _, _) in Links.Walk(root, x => exclude.Contains(x.Name), cancellationToken: ct))
         {
-            ct.ThrowIfCancellationRequested();
-            var dir = stack.Pop();
-            IEnumerable<FileEntry> entries;
-            try
-            {
-                entries = DirectoryReader.Enumerate(dir).ToList();
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            {
-                continue;
-            }
-
-            foreach (var e in entries)
-            {
-                if (exclude.Contains(e.Name)) continue;
-                into.Add(new IndexEntry(e.Name, e.FullPath, e.IsDirectory));
-                // Do not follow junctions/symlinks: avoids cycles and duplicate trees.
-                if (e.IsDirectory && !e.Attributes.HasFlag(FileAttributes.ReparsePoint)) stack.Push(e.FullPath);
-            }
+            into.Add(new IndexEntry(e.Name, e.FullPath, e.IsDirectory));
         }
     }
 

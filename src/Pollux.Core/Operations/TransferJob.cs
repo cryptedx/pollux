@@ -46,6 +46,7 @@ public sealed class TransferJob(TransferRequest request) : IDisposable
     private readonly List<string> _errors = [];
     private readonly List<TransferStep> _journal = [];
     private readonly CancellationTokenSource _cancel = new();
+    private readonly TaskCompletionSource _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource? _resume;
 
     public int Id { get; } = Interlocked.Increment(ref _nextId);
@@ -68,6 +69,12 @@ public sealed class TransferJob(TransferRequest request) : IDisposable
     public bool IsFinished => State is TransferState.Completed or TransferState.Cancelled or TransferState.Failed;
 
     public CancellationToken CancellationToken => _cancel.Token;
+
+    /// <summary>
+    /// Completes once the queue has reported this job's end and no longer counts it in <see cref="Transfers.IsBusy"/>:
+    /// what follows a Transfer (an undo, the next action) awaits this, not the queue's <c>finished</c> callback.
+    /// </summary>
+    public Task Ended => _ended.Task;
 
     public event Action? ProgressChanged;
     public event Action? StateChanged;
@@ -129,6 +136,8 @@ public sealed class TransferJob(TransferRequest request) : IDisposable
         if (error is not null) Error = error;
         StateChanged?.Invoke();
     }
+
+    internal void MarkEnded() => _ended.TrySetResult();
 
     internal void Report(TransferProgress progress)
     {

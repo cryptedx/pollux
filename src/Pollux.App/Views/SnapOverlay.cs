@@ -36,6 +36,7 @@ internal sealed partial class SnapOverlay : Window
         p.SetBorderAndTitleBar(false, false);
         AppWindow.SetPresenter(p);
         AppWindow.IsShownInSwitchers = false;
+        FramelessWindow.RemoveFrame(Hwnd);
 
         _surface = new SnapSurface(this);
         Content = _surface;
@@ -79,7 +80,8 @@ internal sealed partial class SnapOverlay : Window
     public void Focus()
     {
         Activate();
-        Native.SetForegroundWindow(Hwnd);
+        // Print and Win+Shift+S come through the keyboard hook, which gives no right to take the foreground.
+        Native.TakeForeground(Hwnd);
         _surface.Focus(FocusState.Programmatic);
     }
 

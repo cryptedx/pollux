@@ -6,9 +6,10 @@ namespace Pollux.Copilot.Chat;
 
 /// <summary>
 /// Turns what the CLI is about to do (a tool call seen by the pre-tool-use hook, or a permission request) into the
-/// <see cref="ToolRequest"/> the Guard Rules judge. Built-in tool names and argument shapes are the CLI's; unknown tools
+/// <see cref="ToolRequest"/> every checkpoint reads: the Guard Rules its kind, paths and URLs, Plan mode whether it
+/// <see cref="ToolRequest.Changes"/> something. Built-in tool names and argument shapes are the CLI's; unknown tools
 /// are inspected generically (every path-like and URL argument) and judged like a write when they name paths, so a new,
-/// renamed, custom or MCP tool is still guarded (fail closed).
+/// renamed, custom or MCP tool is still guarded (fail closed), and Plan mode refuses them.
 /// </summary>
 public static class GuardRequests
 {
@@ -36,20 +37,46 @@ public static class GuardRequests
     /// <summary>
     /// Tools that only steer the session itself or read its state, without side effects: judged as a plain read of
     /// nothing, so a Tainted Chat, which asks before every other tool (SECURITY.md S-12), does not prompt on every turn.
-    /// exit_plan_mode is not one: it turns planning into acting, which a Tainted Chat confirms.
+    /// exit_plan_mode is not one but a session tool: it turns planning into acting, which a Tainted Chat confirms.
     /// </summary>
     private static readonly HashSet<string> SteeringTools = new(StringComparer.OrdinalIgnoreCase)
     {
         "report_intent", "ask_user", "task_complete", "read_agent", "list_agents", "pollux_read_panes",
     };
 
+    /// <summary>
+    /// Tools that steer the session's course without touching anything themselves: leaving plan mode, a sub-agent (its
+    /// tool calls pass the checkpoints one by one) and a skill. Plan mode keeps them; otherwise they are judged like any
+    /// other tool by their arguments, so a Tainted Chat confirms them.
+    /// </summary>
+    private static readonly HashSet<string> SessionTools = new(StringComparer.OrdinalIgnoreCase) { "exit_plan_mode", "task", "skill" };
+
     /// <summary>The Pollux tool that opens a folder in a Pane.</summary>
     private const string NavigateTool = "pollux_navigate";
+
+    /// <summary>Every tool name classified here by name; any other is an unknown tool.</summary>
+    internal static IReadOnlyCollection<string> KnownTools { get; } = new HashSet<string>(
+        [.. ShellTools, .. WriteTools, .. ReadTools, .. UrlTools, .. SteeringTools, .. SessionTools, NavigateTool], StringComparer.OrdinalIgnoreCase);
 
     private static readonly string[] PatchFileMarkers = ["*** Update File:", "*** Add File:", "*** Delete File:", "*** Move to:"];
 
     /// <summary>A tool call as the pre-tool-use hook sees it: the tool's name and its arguments.</summary>
     public static ToolRequest FromHook(string toolName, JsonElement? args)
+    {
+        var request = Classify(toolName, args);
+        return request with { Changes = CanChange(toolName, request.Kind) };
+    }
+
+    /// <summary>
+    /// Whether a call of <paramref name="toolName"/> classified as <paramref name="kind"/> can change something, so Plan
+    /// mode refuses it: not a session tool, nor a tool known to read, fetch or steer that does read or fetch. Any other
+    /// tool can, unknown ones included (fail closed).
+    /// </summary>
+    private static bool CanChange(string toolName, ToolKind kind) =>
+        !(SessionTools.Contains(toolName)
+          || ((ReadTools.Contains(toolName) || UrlTools.Contains(toolName) || SteeringTools.Contains(toolName)) && kind is ToolKind.Read or ToolKind.Url));
+
+    private static ToolRequest Classify(string toolName, JsonElement? args)
     {
         if (ShellTools.Contains(toolName))
         {
@@ -91,6 +118,7 @@ public static class GuardRequests
         return new ToolRequest(kind, null, paths.Distinct().ToList(), urls.Distinct().ToList())
         {
             Recursive = kind == ToolKind.Read && RecursiveTools.Contains(toolName),
+            Tool = kind == ToolKind.Other ? toolName : null,
         };
     }
 
@@ -101,11 +129,19 @@ public static class GuardRequests
         PermissionRequestRead r => ToolRequest.Read(r.Path),
         PermissionRequestWrite w => ToolRequest.Write(w.FileName),
         PermissionRequestUrl u => ToolRequest.Url(u.Url),
-        PermissionRequestHook h => FromHook(h.ToolName, h.ToolArgs),
-        PermissionRequestCustomTool c => FromHook(c.ToolName, c.Args),
-        PermissionRequestMcp m => FromHook(m.ToolName, m.Args),
+        PermissionRequestHook h => Named(h.ToolName, h.ToolArgs),
+        PermissionRequestCustomTool c => Named(c.ToolName, c.Args),
+        PermissionRequestMcp m => Named(m.ToolName, m.Args),
         _ => ToolRequest.Other(),
     };
+
+    /// <summary>
+    /// A tool a permission request names: judged like the hook judges it, except that a session tool is not trusted by its
+    /// name. The CLI's own session tools never ask; a request naming one comes from an MCP server or another hook's
+    /// question, so Plan mode refuses it (fail closed).
+    /// </summary>
+    private static ToolRequest Named(string toolName, JsonElement? args) =>
+        SessionTools.Contains(toolName) ? FromHook(toolName, args) with { Changes = true } : FromHook(toolName, args);
 
     private static string? Text(JsonElement? args, string name) =>
         args is { ValueKind: JsonValueKind.Object } o && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

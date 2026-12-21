@@ -66,16 +66,25 @@ public static class LaunchPlanner
     {
         var ids = intent.PackageIds.Where(IsSafeWingetId).ToList();
         if (ids.Count == 0) return new LaunchPlan.Missing("No package to update.");
-        if (Find("winget", context, out var rejected) is not { } winget) return new LaunchPlan.Missing(rejected is null ? WingetMissing : NotInAdminInstance("winget", rejected));
+        // winget on PATH only tells us it is installed: its alias folder (%LOCALAPPDATA%\Microsoft\WindowsApps) is writable by
+        // every process of the user, so the elevated script never runs it. It resolves the real App Installer package
+        // itself, whose folder under Program Files\WindowsApps only administrators can write (SECURITY.md S-31).
+        if (Find("winget", context, out var rejected) is null) return new LaunchPlan.Missing(rejected is null ? WingetMissing : NotInAdminInstance("winget", rejected));
 
-        // Ids are plain dotted names (no quotes or shell syntax) and the script is passed encoded; winget is the
-        // absolute path found here, so the elevated PowerShell resolves no name of its own.
-        var exe = "& '" + winget.Replace("'", "''", StringComparison.Ordinal) + "'";
-        var script = string.Join("; ", ids.Select(id => $"{exe} upgrade --id '{id}' --exact --accept-source-agreements --accept-package-agreements"))
-            + "; Read-Host 'Done. Press Enter to close'";
+        // Ids are plain dotted names (no quotes or shell syntax) and the script is passed encoded.
+        // The window's exit code is the number of failed upgrades, so Pollux knows whether it can trust the run.
+        var script = ResolveWinget + "$failed = 0; "
+            + string.Join("; ", ids.Select(id => $"& $winget upgrade --id '{id}' --exact --accept-source-agreements --accept-package-agreements; if ($LASTEXITCODE -ne 0) {{ $failed++ }}"))
+            + "; Read-Host 'Done. Press Enter to close'; exit $failed";
         var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
         return new LaunchPlan.Run("Windows PowerShell", WindowsPowerShell(context), $"-NoProfile -EncodedCommand {encoded}", context.SystemDirectory, Hidden: false, Elevated: true);
     }
+
+    /// <summary>Elevated script prefix: $winget is winget.exe of the installed App Installer package, or the script stops.</summary>
+    internal const string ResolveWinget =
+        "$package = Get-AppxPackage -Name Microsoft.DesktopAppInstaller | Sort-Object Version -Descending | Select-Object -First 1; "
+        + "$winget = if ($package) { Join-Path $package.InstallLocation 'winget.exe' }; "
+        + "if (-not $winget -or -not (Test-Path -LiteralPath $winget)) { Read-Host 'winget (App Installer) not found. Press Enter to close'; exit 1 }; ";
 
     /// <summary>winget ids are dotted names; anything else (shortened "…" ids, quotes, spaces) never reaches a command line.</summary>
     public static bool IsSafeWingetId(string id) =>

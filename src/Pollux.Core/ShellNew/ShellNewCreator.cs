@@ -1,3 +1,5 @@
+using Pollux.Core.Files;
+
 namespace Pollux.Core.ShellNew;
 
 /// <summary>Naming and creating the file of a <see cref="ShellNewEntry"/>.</summary>
@@ -9,9 +11,7 @@ public static class ShellNewCreator
         var display = Sanitize(entry.DisplayName);
         // Registered item names are often already "new" names ("Neues Office Open XML-Dokument"), like Explorer uses them.
         var stem = display.StartsWith("New", StringComparison.OrdinalIgnoreCase) || display.StartsWith("Neu", StringComparison.OrdinalIgnoreCase) ? display : "New " + display;
-        var name = stem + entry.Extension;
-        for (var i = 2; exists(name); i++) name = $"{stem} ({i}){entry.Extension}";
-        return name;
+        return KeepBoth.Numbered(stem, entry.Extension, exists);
     }
 
     /// <summary>Display names come from the registry: invalid file name characters and trailing dots/spaces go.</summary>
@@ -24,56 +24,22 @@ public static class ShellNewCreator
     }
 
     /// <summary>
-    /// Creates the file in <paramref name="directory"/> under a unique name and returns its full path. Never overwrites: a name taken
-    /// meanwhile moves on to the next number. Blocking I/O; call off the UI thread (<see cref="CreateAsync"/>).
+    /// Fills the new file of <paramref name="entry"/>: a copy of its template, its data, or nothing. Blocking I/O; the File
+    /// Action that creates the file (FileActions.NewFileAsync) calls it off the UI thread and removes a half-written file.
     /// </summary>
-    public static string Create(string directory, ShellNewEntry entry)
+    public static void Write(ShellNewEntry entry, Stream stream)
     {
-        for (var attempt = 0; ; attempt++)
+        ArgumentNullException.ThrowIfNull(entry);
+        ArgumentNullException.ThrowIfNull(stream);
+        if (entry.Kind == ShellNewKind.Template)
         {
-            var name = UniqueName(entry, n => File.Exists(Path.Combine(directory, n)) || Directory.Exists(Path.Combine(directory, n)));
-            var path = Path.Combine(directory, name);
-            try
-            {
-                WriteNew(path, entry);
-                return path;
-            }
-            catch (IOException) when (attempt < 20 && File.Exists(path))
-            {
-            }
+            using var template = new FileStream(entry.TemplatePath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            template.CopyTo(stream);
         }
-    }
-
-    public static Task<string> CreateAsync(string directory, ShellNewEntry entry) => Task.Run(() => Create(directory, entry));
-
-    private static void WriteNew(string path, ShellNewEntry entry)
-    {
-        var created = false;
-        try
+        else if (entry.Kind == ShellNewKind.Data)
         {
-            using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            created = true;
-            if (entry.Kind == ShellNewKind.Template)
-            {
-                using var template = new FileStream(entry.TemplatePath!, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                template.CopyTo(stream);
-            }
-            else if (entry.Kind == ShellNewKind.Data)
-            {
-                stream.Write(entry.Data!);
-            }
+            stream.Write(entry.Data!);
         }
-        catch
-        {
-            // A half-written file would show up as a new item; a name someone else took (CreateNew failed) is not ours to delete.
-            if (created) TryDelete(path);
-            throw;
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 }
 

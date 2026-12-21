@@ -460,20 +460,6 @@ public sealed class UndoHistoryTests
         Assert.IsNull(UndoEntry.Transfer(await Run(TransferKind.Copy, [S("a.txt")], Dst, ConflictPolicy.Skip)));
     }
 
-    [TestMethod]
-    public async Task FollowsFinishedJobsOfTheQueue()
-    {
-        var history = new UndoHistory();
-        var queue = new Transfers();
-        history.Follow(queue);
-
-        queue.Enqueue(new TransferRequest(TransferKind.Copy, [S("a.txt")], Dst), _ => Task.FromResult(new ConflictDecision(ConflictChoice.Skip, true)));
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (!history.CanUndo && DateTime.UtcNow < deadline) await Task.Delay(20);
-
-        Assert.AreEqual("Copy a.txt → dst", history.UndoLabel);
-    }
-
     // ---------------- copies and moves through the Windows shell ----------------
 
     [TestMethod]

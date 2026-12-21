@@ -71,12 +71,41 @@ public sealed class GitGateConfigScanTests
     [DataRow("[core]\n\teditor = evil.exe\n", "core.editor")]
     [DataRow("[core]\n\thooksPath = ../evil-hooks\n", "core.hookspath")]
     [DataRow("[core]\n\tattributesFile = ../evil-attributes\n", "core.attributesfile")]
+    // Audit run-1: keys that make status read or fetch from somewhere else (promisor remotes run the remote's uploadpack
+    // command or contact the host; core.worktree and core.excludesFile can point at a UNC path).
+    [DataRow("[extensions]\n\tpartialClone = origin\n", "extensions.partialclone")]
+    [DataRow("[remote \"origin\"]\n\tpromisor = true\n", "remote.origin.promisor")]
+    [DataRow("[remote \"origin\"]\n\tpartialclonefilter = blob:none\n", "remote.origin.partialclonefilter")]
+    [DataRow("[remote \"origin\"]\n\tuploadpack = evil.exe\n", "remote.origin.uploadpack")]
+    [DataRow("[remote \"origin\"]\n\tvcs = evil\n", "remote.origin.vcs")]
+    [DataRow("[core]\n\tworktree = //attacker/share/wt\n", "core.worktree")]
+    [DataRow("[core]\n\texcludesFile = //attacker/share/ignore\n", "core.excludesfile")]
     public void EveryHostileKeyIsRefused(string config, string key)
     {
         var result = Evaluate(TrustedRepo("[core]\n\tbare = false\n" + config));
 
         Assert.AreEqual(GitGateMode.BranchOnly, result.Mode);
         Assert.AreEqual(key, result.RefusedConfigKey);
+    }
+
+    [TestMethod]
+    public void AlternatesAreRefusedBecauseTheyCanPointAtANetworkShare()
+    {
+        var repo = TrustedRepo("[core]\n\tbare = false\n");
+        Directory.CreateDirectory(Path.Combine(repo, ".git", "objects", "info"));
+        File.WriteAllText(Path.Combine(repo, ".git", "objects", "info", "alternates"), "//attacker/share/objects\n");
+
+        var result = Evaluate(repo);
+
+        Assert.AreEqual(GitGateMode.BranchOnly, result.Mode, "git status must not read objects from an alternate store");
+        Assert.AreEqual("objects/info/alternates", result.RefusedConfigKey);
+    }
+
+    [TestMethod]
+    public void StatusDoesNotStartGitInSubmodules()
+    {
+        // A gitlink makes "git status" start a child git inside the submodule, which reads the submodule's own config.
+        CollectionAssert.Contains(GitStatusCommand.Arguments.ToList(), "--ignore-submodules=all");
     }
 
     [TestMethod]

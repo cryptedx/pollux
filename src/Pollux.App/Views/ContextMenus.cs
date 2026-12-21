@@ -8,14 +8,18 @@ using Pollux.Core.ShellNew;
 
 namespace Pollux.App.Views;
 
-/// <summary>Pollux's compact context menus. "More options" falls back to the shell for everything else.</summary>
+/// <summary>
+/// Pollux's compact context menus. "More options" falls back to the shell for everything else. The builders lay the
+/// menus out; an entry the command gate refuses in the active Pane is left out (<see cref="IPaneHost.Allows"/>).
+/// </summary>
 internal static class ContextMenus
 {
-    public static MenuFlyout ForSelection(IPaneHost host, IReadOnlyList<FileItem> selection, string? folder, bool searchResults = false)
+    public static MenuFlyout ForSelection(IPaneHost host, IReadOnlyList<FileItem> selection, string? folder)
     {
         var menu = new MenuFlyout();
-        void Add(string text, string command, string? key = null)
+        void Add(string text, string command)
         {
+            if (!host.Allows(command)) return;
             var item = new MenuFlyoutItem { Text = text };
             var chord = host.Services.Keys.KeyFor(command);
             if (chord is not null) item.KeyboardAcceleratorTextOverride = chord.Value.ToString();
@@ -23,7 +27,7 @@ internal static class ContextMenus
             menu.Items.Add(item);
         }
 
-        void Sep() => menu.Items.Add(new MenuFlyoutSeparator());
+        void Sep() => Separator(menu);
 
         if (selection.Count > 0)
         {
@@ -47,22 +51,19 @@ internal static class ContextMenus
             Add("Copy name", "file.copyName");
             Sep();
             if (selection.Count == 1) Add("Rename", "file.rename");
-            else if (selection.Count > 1 && !searchResults) Add("Batch rename…", "file.batchRename");
+            else if (selection.Count > 1) Add("Batch rename…", "file.batchRename");
             Add("Delete", "file.delete");
             Add("Add bookmark", "bookmark.addSelection");
-            if (CopilotAvailability.IsAvailable(host.Services.Settings.Copilot, MainWindow.IsElevated))
+            var sub = new MenuFlyoutSubItem { Text = "Copilot" };
+            foreach (var a in SelectionActions.For(host.Services.Settings.Copilot).Where(a => host.Allows(a.CommandId)))
             {
-                var sub = new MenuFlyoutSubItem { Text = "Copilot" };
-                foreach (var a in SelectionActions.For(host.Services.Settings.Copilot))
-                {
-                    var item = new MenuFlyoutItem { Text = a.Title };
-                    var id = a.CommandId;
-                    item.Click += (_, _) => host.Execute(id);
-                    sub.Items.Add(item);
-                }
-
-                menu.Items.Add(sub);
+                var item = new MenuFlyoutItem { Text = a.Title };
+                var id = a.CommandId;
+                item.Click += (_, _) => host.Execute(id);
+                sub.Items.Add(item);
             }
+
+            if (sub.Items.Count > 0) menu.Items.Add(sub);
 
             Sep();
             Add("Properties", "file.properties");
@@ -72,7 +73,7 @@ internal static class ContextMenus
         else if (folder is not null)
         {
             Add("Paste", "file.paste");
-            menu.Items.Add(NewMenu(host, folder));
+            if (host.Allows("file.newFolder")) menu.Items.Add(NewMenu(host, folder));
             Sep();
             Add("Terminal here", "terminal.open");
             Add("Open in VS Code", "integration.vscode");
@@ -83,7 +84,7 @@ internal static class ContextMenus
             Add("Properties", "file.properties");
         }
 
-        return menu;
+        return Trimmed(menu);
     }
 
     /// <summary>"New >": Folder, Text file, then the registered templates (not yet read at the first right-click: then only the first two).</summary>
@@ -138,13 +139,15 @@ internal static class ContextMenus
 
     /// <summary>
     /// The menu of a read-only location (a zip, a server's shares, a shell folder): open, copy out and paths, nothing that
-    /// would change it. Shell folders and shares also get Properties and the full Windows menu.
+    /// would change it. Open with, copying, Properties and the Windows menu appear only where <see cref="ItemVerbs"/> does
+    /// not refuse them for the selection, or for the shown <paramref name="location"/>.
     /// </summary>
-    public static MenuFlyout ForReadOnly(IPaneHost host, IReadOnlyList<FileItem> selection, LocationKind kind)
+    public static MenuFlyout ForReadOnly(IPaneHost host, IReadOnlyList<FileItem> selection, string location)
     {
         var menu = new MenuFlyout();
-        void Add(string text, string command)
+        void Add(string text, string command, bool offered = true)
         {
+            if (!offered || !host.Allows(command)) return;
             var item = new MenuFlyoutItem { Text = text };
             var chord = host.Services.Keys.KeyFor(command);
             if (chord is not null) item.KeyboardAcceleratorTextOverride = chord.Value.ToString();
@@ -152,39 +155,34 @@ internal static class ContextMenus
             menu.Items.Add(item);
         }
 
-        void Sep() => menu.Items.Add(new MenuFlyoutSeparator());
+        void Sep() => Separator(menu);
 
-        var zip = kind == LocationKind.Zip;
-        var shell = kind != LocationKind.Zip;
+        var paths = selection.Select(i => i.Path).ToList();
+        var properties = ItemVerbs.Properties(paths, location) is not PropertiesPlan.Refuse;
         if (selection.Count > 0)
         {
             Add("Open", "file.open");
-            if (selection.Count == 1 && !selection[0].IsDirectory) Add("Open with…", "file.openWith");
-            if (Locations.Access(kind).CanCopyOut)
-            {
-                Sep();
-                Add("Copy", "file.copy");
-                Add(zip ? "Extract to other pane" : "Copy to other pane", "file.copyToOther");
-            }
+            if (selection.Count == 1) Add("Open with…", "file.openWith", ItemVerbs.OpenWith(selection[0].Entry) is not OpenWithPlan.Refuse);
+            Sep();
+            var copy = ItemVerbs.Copy(paths);
+            Add("Copy", "file.copy", copy is not CopyPlan.Refuse);
+            Add(copy is CopyPlan.Extract ? "Extract to other pane" : "Copy to other pane", "file.copyToOther", copy is not CopyPlan.Refuse);
 
             Sep();
             Add("Copy path", "file.copyPath");
             Add("Copy name", "file.copyName");
-            if (shell)
-            {
-                Sep();
-                Add("Properties", "file.properties");
-                Add("More options (Windows menu)", "file.shellMenu");
-            }
+            Sep();
+            Add("Properties", "file.properties", properties);
+            Add("More options (Windows menu)", "file.shellMenu", ItemVerbs.WindowsMenu(paths, location) is not WindowsMenuPlan.Refuse);
         }
         else
         {
             Add("Copy path", "file.copyPath");
             Add("Refresh", "view.refresh");
-            if (kind == LocationKind.Shell) Add("Properties", "file.properties");
+            Add("Properties", "file.properties", properties);
         }
 
-        return menu;
+        return Trimmed(menu);
     }
 
     /// <summary>The Recycle Bin's menu: its entries can only be restored or deleted for good.</summary>
@@ -194,6 +192,7 @@ internal static class ContextMenus
         // keyOf: the command whose shortcut reaches this one there (Delete runs "delete permanently" in the bin).
         void Add(string text, string command, string? keyOf = null)
         {
+            if (!host.Allows(command)) return;
             var item = new MenuFlyoutItem { Text = text };
             var chord = host.Services.Keys.KeyFor(keyOf ?? command);
             if (chord is not null) item.KeyboardAcceleratorTextOverride = chord.Value.ToString();
@@ -205,11 +204,24 @@ internal static class ContextMenus
         {
             Add("Restore", "recycle.restore");
             Add("Delete permanently…", "recycle.deletePermanent", "file.delete");
-            menu.Items.Add(new MenuFlyoutSeparator());
+            Separator(menu);
         }
 
         Add("Empty Recycle Bin…", "recycle.empty");
         Add("Refresh", "view.refresh");
+        return Trimmed(menu);
+    }
+
+    /// <summary>A separator, unless the menu is empty or already ends in one (the entries before it may all be left out).</summary>
+    private static void Separator(MenuFlyout menu)
+    {
+        if (menu.Items.Count > 0 && menu.Items[^1] is not MenuFlyoutSeparator) menu.Items.Add(new MenuFlyoutSeparator());
+    }
+
+    /// <summary><paramref name="menu"/> without a trailing separator.</summary>
+    private static MenuFlyout Trimmed(MenuFlyout menu)
+    {
+        if (menu.Items.Count > 0 && menu.Items[^1] is MenuFlyoutSeparator) menu.Items.RemoveAt(menu.Items.Count - 1);
         return menu;
     }
 }

@@ -36,6 +36,15 @@ public sealed class SnapOcrTests
     }
 
     [TestMethod]
+    public void WithNoLanguageInstalledThereIsNoneWithOrWithoutASetting()
+    {
+        // A PC without any OCR language: SnapTextRecognition then hints that none is installed, even with a setting.
+        Assert.IsNull(SnapOcrLanguage.Choose(null, ["de-DE", "en-US"], []));
+        Assert.IsNull(SnapOcrLanguage.Choose("de-DE", ["de-DE"], []));
+        Assert.IsNull(SnapOcrLanguage.Choose("en", ["en-US"], []));
+    }
+
+    [TestMethod]
     public void LinesAreJoinedAndALargeGapStartsAParagraph()
     {
         var lines = new SnapOcrLine[]

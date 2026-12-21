@@ -42,7 +42,7 @@ public static class CommandRegistry
         var list = CommandCatalog.All.Where(c => CopilotAvailability.AllowsCommand(c.Id, copilotAvailable)).ToList();
         if (copilotAvailable)
         {
-            list.AddRange(SelectionActions.For(copilot).Select(a => new CommandDefinition(a.CommandId, "Copilot: " + a.Title)));
+            list.AddRange(SelectionActions.For(copilot).Select(a => new CommandDefinition(a.CommandId, "Copilot: " + a.Title, CommandScope.Folder)));
         }
 
         return list;

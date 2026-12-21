@@ -35,40 +35,16 @@ public static class FolderSearch
     public static IEnumerable<FolderSearchHit> Enumerate(string root, FolderSearchQuery query, FolderSearchOptions options, CancellationToken cancellationToken)
     {
         var exclude = new HashSet<string>(options.ExcludeNames, StringComparer.OrdinalIgnoreCase);
-        // "C:\dev" and "C:\dev\" cut 7 chars; a drive root ("C:\") keeps its separator when trimmed.
-        var trimmed = Path.TrimEndingDirectorySeparator(root);
-        var prefix = trimmed.Length + (Path.EndsInDirectorySeparator(trimmed) ? 0 : 1);
         var found = 0;
-        var folders = new Queue<string>();
-        folders.Enqueue(root);
-        while (folders.Count > 0)
+        foreach (var (e, relative, _) in Links.Walk(root, x => exclude.Contains(x.Name) || !IsListed(x, options), cancellationToken: cancellationToken))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            var folder = folders.Dequeue();
-            List<FileEntry> entries;
-            try
-            {
-                entries = [.. DirectoryReader.Enumerate(folder)];
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
-            {
-                continue;
-            }
+            if (!query.Matches(e)) continue;
+            if (query.Content is { } text && !ContentMatches(e, text, options.MaxContentBytes, cancellationToken)) continue;
 
-            foreach (var e in entries)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (exclude.Contains(e.Name) || !IsListed(e, options)) continue;
-                if (e.IsDirectory && !IsLink(e)) folders.Enqueue(e.FullPath);
-                if (!query.Matches(e)) continue;
-                if (query.Content is { } text && !ContentMatches(e, text, options.MaxContentBytes, cancellationToken)) continue;
-
-                var relative = e.FullPath.Length > prefix ? e.FullPath[prefix..] : e.Name;
-                var offset = relative.Length - e.Name.Length;
-                var highlights = query.Highlights(e.Name).Select(r => r with { Start = r.Start + offset }).ToList();
-                yield return new FolderSearchHit(e, relative, highlights);
-                if (++found >= options.MaxResults) yield break;
-            }
+            var offset = relative.Length - e.Name.Length;
+            var highlights = query.Highlights(e.Name).Select(r => r with { Start = r.Start + offset }).ToList();
+            yield return new FolderSearchHit(e, relative, highlights);
+            if (++found >= options.MaxResults) yield break;
         }
     }
 
@@ -127,23 +103,6 @@ public static class FolderSearch
         if (e.Name.EndsWith(FolderProjection.PartSuffix, StringComparison.OrdinalIgnoreCase)) return false;
         if (!options.IncludeHidden && e.IsHidden) return false;
         return options.IncludeSystem || !(e.IsSystem && e.IsHidden);
-    }
-
-    /// <summary>
-    /// A junction or symbolic link (entering it could loop or walk a tree twice). Other reparse points, such as
-    /// OneDrive folders, are ordinary folders.
-    /// </summary>
-    private static bool IsLink(FileEntry e)
-    {
-        if (!e.Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
-        try
-        {
-            return new DirectoryInfo(e.FullPath).LinkTarget is not null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return true;
-        }
     }
 
     private static bool ContentMatches(FileEntry e, string text, long maxBytes, CancellationToken cancellationToken)

@@ -152,10 +152,25 @@ public sealed class PathCompletionTests
     }
 
     [TestMethod]
-    public void UncPathsComplete()
+    public void UncPathsCompleteOnTheServerTheTabIsAlreadyOn()
     {
-        CollectionAssert.AreEqual(new[] { @"\\srv\share\Team\", @"\\srv\share\t.txt" }, Texts(Run(@"\\srv\share\t")));
-        CollectionAssert.AreEqual(new[] { @"\\srv\share\Team\Sub\" }, Texts(Run(@"\\srv\share\Team\s")));
+        const string onSrv = @"\\srv\share";
+        CollectionAssert.AreEqual(new[] { @"\\srv\share\Team\", @"\\srv\share\t.txt" }, Texts(Run(@"\\srv\share\t", current: onSrv)));
+        CollectionAssert.AreEqual(new[] { @"\\srv\share\Team\Sub\" }, Texts(Run(@"\\srv\share\Team\s", current: onSrv)));
+    }
+
+    [TestMethod]
+    public void TypingOrPastingAUncPathNeverContactsAnotherHost()
+    {
+        // Listing \\evil\s\ would make Windows authenticate to that host (NTLM) before the user pressed Enter (ADR 0010).
+        var lister = Disk().Add(@"\\evil\s", FakeLister.File("a.txt"));
+        foreach (var typed in new[] { @"\\evil\s\a", @"\\?\UNC\evil\s\a", @"\\srv\share\t" })
+        {
+            Assert.AreEqual(0, Run(typed, lister).Candidates.Count, typed);
+        }
+
+        Assert.AreEqual(0, Run(@"\\evil\s\a", lister, current: @"\\srv\share").Candidates.Count);
+        Assert.AreEqual(0, lister.Calls.Count);
     }
 
     [TestMethod]

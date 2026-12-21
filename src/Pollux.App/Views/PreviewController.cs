@@ -81,10 +81,10 @@ internal sealed class PreviewController(Grid host, TextBlock title, TextBlock me
     }
 
     /// <summary>
-    /// Windows preview handlers are on (<c>preview.useShellHandlers</c>), except in the Admin Instance: the surrogate would
+    /// Windows preview handlers are on (<c>preview.useShellHandlers</c>), never in the Admin Instance: the surrogate would
     /// run third-party handler code elevated.
     /// </summary>
-    private static bool UsesShellHandlers => App.Instance.Services.Settings.Preview.UseShellHandlers && !MainWindow.IsElevated;
+    private static bool UsesShellHandlers => App.Instance.Effective.Values.Preview.UseShellHandlers;
 
     /// <summary>Hides and unloads a Windows preview handler (Quick Look closed); the next <see cref="Show"/> starts over.</summary>
     public void Unload() => _shell?.Clear();

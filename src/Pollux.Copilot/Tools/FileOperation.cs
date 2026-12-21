@@ -35,7 +35,6 @@ public sealed record FileOperation(FileOperationKind Kind, IReadOnlyList<string>
         ["pollux_add_bookmark"] = FileOperationKind.AddBookmark,
     };
 
-    private static readonly SearchValues<char> InvalidNameChars = SearchValues.Create("\\/:*?\"<>|");
     private static readonly SearchValues<char> WildcardChars = SearchValues.Create("*?\"<>|");
 
     /// <summary>The tool's name.</summary>
@@ -49,21 +48,6 @@ public sealed record FileOperation(FileOperationKind Kind, IReadOnlyList<string>
         FileOperationKind.NewFolder => [WinPath.Combine(Paths[0], Name!)],
         _ => [],
     };
-
-    /// <summary>
-    /// Where the entries of a copy or move really went: <see cref="Targets"/>, except that an entry the shell gave a new
-    /// name because its name was taken (<paramref name="renamed"/>, matched by its source or its intended target) is
-    /// reported under that name.
-    /// </summary>
-    public IReadOnlyList<string> TargetsAfter(IReadOnlyList<RenamedEntry> renamed)
-    {
-        ArgumentNullException.ThrowIfNull(renamed);
-        if (Kind is not (FileOperationKind.Copy or FileOperationKind.Move)) return Targets;
-        return [.. Paths.Zip(Targets, (source, target) =>
-            renamed.FirstOrDefault(r => Same(r.OldPath, source) || Same(r.OldPath, target)) is { } r ? WinPath.Normalize(r.NewPath) : target)];
-
-        static bool Same(string a, string b) => string.Equals(WinPath.Normalize(a), b, StringComparison.OrdinalIgnoreCase);
-    }
 
     /// <summary>
     /// What the Guard Rules judge: the sources a copy reads; every path a move, rename or recycle changes (sources and
@@ -100,41 +84,6 @@ public sealed record FileOperation(FileOperationKind Kind, IReadOnlyList<string>
         FileOperationKind.NewFolder => $"new folder {Targets[0]}",
         _ => $"bookmark {Paths[0]}" + (string.IsNullOrEmpty(Name) ? "" : $" as {Name}") + (string.IsNullOrEmpty(Group) ? "" : $" in {Group}"),
     };
-
-    /// <summary>
-    /// What stops the operation before it starts (a missing entry or folder, a destination that is a file, a name that is
-    /// taken), judged with the given existence checks; null when nothing does. A rename to the same path in another case
-    /// is not "taken".
-    /// </summary>
-    public string? Precheck(Func<string, bool> fileExists, Func<string, bool> directoryExists)
-    {
-        ArgumentNullException.ThrowIfNull(fileExists);
-        ArgumentNullException.ThrowIfNull(directoryExists);
-        bool Exists(string p) => fileExists(p) || directoryExists(p);
-
-        if (Kind == FileOperationKind.NewFolder)
-        {
-            if (!directoryExists(Paths[0])) return $"The folder {Paths[0]} does not exist.";
-        }
-        else if (Paths.FirstOrDefault(p => !Exists(p)) is { } missing)
-        {
-            return $"{missing} does not exist.";
-        }
-
-        if (Kind is FileOperationKind.Copy or FileOperationKind.Move && Destination is { } destination && fileExists(destination))
-        {
-            return $"{destination} is a file, not a folder.";
-        }
-
-        if (Kind is FileOperationKind.Rename or FileOperationKind.NewFolder
-            && Exists(Targets[0])
-            && !(Kind == FileOperationKind.Rename && string.Equals(Targets[0], Paths[0], StringComparison.OrdinalIgnoreCase)))
-        {
-            return $"{Targets[0]} exists already.";
-        }
-
-        return null;
-    }
 
     private static string Count(int n) => n == 1 ? "1 entry" : $"{n} entries";
 
@@ -217,12 +166,12 @@ public sealed record FileOperation(FileOperationKind Kind, IReadOnlyList<string>
         return rooted && !p.Split('\\').Any(s => s is "." or "..") && p.AsSpan().IndexOfAny(WildcardChars) < 0;
     }
 
+    /// <summary>The same rule as every File Action's (<see cref="WinPath.ValidateFileName"/>), so the Guard Rules judge the path that is created.</summary>
     private static bool IsPlainName(string? name, out string? error)
     {
         var n = name?.Trim();
         error = string.IsNullOrEmpty(n) ? "No name given."
-            : n is "." or ".." || n.EndsWith('.') ? $"\"{n}\" is not a valid name."
-            : n.AsSpan().IndexOfAny(InvalidNameChars) >= 0 ? $"\"{n}\" is not a plain name (no \\ / : * ? \" < > |)."
+            : WinPath.ValidateFileName(n) is { } problem ? $"\"{n}\" is not a valid name: {char.ToLowerInvariant(problem[0])}{problem[1..]}."
             : null;
         return error is null;
     }
@@ -233,9 +182,6 @@ public sealed record FileOperation(FileOperationKind Kind, IReadOnlyList<string>
         return null;
     }
 }
-
-/// <summary>An entry the shell gave a new name during a copy or move because its name was taken in the destination.</summary>
-public sealed record RenamedEntry(string OldPath, string NewPath);
 
 /// <summary>What a Pollux file tool reports: whether it worked, the paths it produced (or changed) and the error.</summary>
 public sealed record FileOperationResult(bool Ok, IReadOnlyList<string> Paths, string? Error);
@@ -261,11 +207,14 @@ public interface IPolluxToolGate
 }
 
 /// <summary>
-/// The file operations Pollux performs for Copilot, implemented by the app (Windows shell: recycle bin and Explorer undo,
-/// never a permanent delete).
+/// The file operations Pollux performs for Copilot, implemented by the app with the window's File Actions (checked like
+/// the user's own, undoable with Ctrl+Z, never a permanent delete; copies and moves through Pollux's queue).
 /// </summary>
 public interface IPolluxFileActions : IPolluxActions
 {
-    /// <summary>Performs a validated, already authorized operation.</summary>
+    /// <summary>
+    /// Performs a validated, already authorized operation; what the disk says against it (an entry gone, a name taken)
+    /// comes back as the result's error.
+    /// </summary>
     Task<FileOperationResult> RunAsync(FileOperation operation, CancellationToken cancellationToken);
 }

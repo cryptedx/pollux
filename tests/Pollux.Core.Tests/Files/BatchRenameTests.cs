@@ -249,6 +249,35 @@ public sealed class BatchRenameTests
         return Plan(new(Template: "{n}{ext}", Start: 2, Step: -1), ["1.txt", "2.txt"]);
     }
 
+    [TestMethod]
+    public void RollBackReversesNewestFirstAndReturnsNothingWhenComplete()
+    {
+        RenameStep[] done = [new("a", "b"), new("c", "d")];
+        var order = new List<string>();
+
+        var stuck = BatchRename.RollBack(done, s => order.Add(s.To));
+
+        CollectionAssert.AreEqual(new[] { "d", "b" }, order);
+        Assert.AreEqual(0, stuck.Count);
+    }
+
+    [TestMethod]
+    public void RollBackKeepsGoingAndReturnsTheStepsThatCouldNotBeReversed()
+    {
+        // Step 4 failed in the app, then reversing step 2 fails too: it must be reported, the others still reversed.
+        RenameStep[] done = [new("a", "x"), new("b", "y"), new("c", "z")];
+        var reversed = new List<string>();
+
+        var stuck = BatchRename.RollBack(done, s =>
+        {
+            if (s.From == "b") throw new IOException("locked");
+            reversed.Add(s.From);
+        });
+
+        CollectionAssert.AreEqual(new[] { "c", "a" }, reversed);
+        CollectionAssert.AreEqual(new[] { new RenameStep("b", "y") }, stuck.ToArray());
+    }
+
     private static void AssertSimulatedResult(string[] start, IReadOnlyList<RenameStep> steps, string[] expected)
     {
         var fs = new HashSet<string>(start, StringComparer.OrdinalIgnoreCase);

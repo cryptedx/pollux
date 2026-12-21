@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using Pollux.Core.Files;
+using Pollux.Core.Origins;
 
 namespace Pollux.Core.Operations;
 
@@ -6,16 +8,28 @@ namespace Pollux.Core.Operations;
 /// Executes a <see cref="TransferJob"/>: plans the work (totals for progress), then copies or moves file by file.
 /// Moves within one volume are renames; everything else is a streamed copy (plus delete for moves).
 /// Partial files are removed on cancel; folders are merged; file conflicts follow the policy or ask.
+/// Symbolic links and junctions are never followed (S-29): a link, at the top or anywhere in a folder, is skipped
+/// with an error, so neither its target's contents are copied nor anything in the target is deleted. Only a move
+/// that is a rename on the same volume takes a top-level link along, and a rename moves the link itself.
 /// </summary>
 public static class TransferRunner
 {
     private sealed record Item(string Source, string Target, bool IsDirectory, long Size, bool FastMove, bool TopLevel);
 
-    public static async Task RunAsync(
+    public static Task RunAsync(
         TransferJob job,
         Func<TransferConflict, Task<ConflictDecision>> ask,
         CancellationToken cancellationToken,
-        int chunkSize = 1024 * 1024)
+        int chunkSize = 1024 * 1024) =>
+        RunAsync(job, ask, Origin.System, chunkSize, cancellationToken);
+
+    /// <param name="origin">Carries the Mark-of-the-Web onto each copy; a seam for tests.</param>
+    internal static async Task RunAsync(
+        TransferJob job,
+        Func<TransferConflict, Task<ConflictDecision>> ask,
+        Origin origin,
+        int chunkSize,
+        CancellationToken cancellationToken)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, job.CancellationToken);
         var ct = linked.Token;
@@ -35,12 +49,13 @@ public static class TransferRunner
                 }
             }
 
-            var unreadable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var plan = await Task.Run(() => Plan(job, target, unreadable), ct).ConfigureAwait(false);
+            // Folders that keep something on a move: unreadable ones and those with a skipped link inside.
+            var incomplete = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var plan = await Task.Run(() => Plan(job, target, incomplete), ct).ConfigureAwait(false);
             var totalBytes = plan.Sum(i => i.IsDirectory ? 0 : i.Size);
             var totalFiles = plan.Count(i => !i.IsDirectory || i.FastMove);
-            var state = new RunState(job, ask, totalBytes, totalFiles, chunkSize);
-            foreach (var dir in unreadable) MarkIncomplete(state, Path.Combine(dir, "x"));
+            var state = new RunState(job, ask, origin, totalBytes, totalFiles, chunkSize);
+            foreach (var dir in incomplete) MarkIncomplete(state, Path.Combine(dir, "x"));
             state.Report("");
 
             foreach (var item in plan)
@@ -66,7 +81,7 @@ public static class TransferRunner
 
     // ---------------- planning ----------------
 
-    private static List<Item> Plan(TransferJob job, string target, HashSet<string> unreadable)
+    private static List<Item> Plan(TransferJob job, string target, HashSet<string> incomplete)
     {
         var request = job.Request;
         var items = new List<Item>();
@@ -83,12 +98,19 @@ public static class TransferRunner
             var name = Path.GetFileName(source);
             var sameFolder = SameFolder(Path.GetDirectoryName(source)!, target);
             if (sameFolder && request.Kind == TransferKind.Move) continue; // moving onto itself is a no-op
-            var dest = Path.Combine(target, sameFolder ? CopyName(target, name, isDir) : name);
+            var dest = Path.Combine(target, sameFolder ? KeepBoth.CopyName(name, isDir, KeepBoth.TakenIn(target)) : name);
 
+            // A rename on the same volume moves a link itself (File.Move / Directory.Move don't follow it).
             var fastMove = request.Kind == TransferKind.Move && SameVolume(source, target) && !Exists(dest);
             if (fastMove)
             {
                 items.Add(new Item(source, dest, isDir, isDir ? 0 : new FileInfo(source).Length, FastMove: true, TopLevel: true));
+                continue;
+            }
+
+            if (Links.Classify(source, File.GetAttributes(source)) is { } topLink)
+            {
+                job.AddError(LinkSkipped(source, topLink));
                 continue;
             }
 
@@ -100,45 +122,40 @@ public static class TransferRunner
 
             items.Add(new Item(source, dest, true, 0, false, TopLevel: true));
 
-            // Walk folder by folder so an unreadable folder is reported (and kept on move) instead of silently skipped.
-            var pending = new Stack<string>();
-            pending.Push(source);
-            var options = new EnumerationOptions { RecurseSubdirectories = false, IgnoreInaccessible = false, AttributesToSkip = 0 };
-            while (pending.Count > 0)
+            // Links (symlinks, junctions) are skipped; other reparse points (OneDrive placeholders, dedup) are copied. An
+            // unreadable folder is reported (and kept on move) instead of silently skipped.
+            var below = Links.Walk(source, unreadable: (dir, ex) =>
             {
-                var dir = pending.Pop();
-                List<FileSystemInfo> children;
-                try
+                job.AddError($"{dir}: {ex.Message}");
+                incomplete.Add(dir);
+            });
+            foreach (var e in below)
+            {
+                if (e.Link is { } link)
                 {
-                    children = new DirectoryInfo(dir).EnumerateFileSystemInfos("*", options).ToList();
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    job.AddError($"{dir}: {ex.Message}");
-                    unreadable.Add(dir);
+                    job.AddError(LinkSkipped(e.Entry.FullPath, link));
+                    incomplete.Add(Path.GetDirectoryName(e.Entry.FullPath)!);
                     continue;
                 }
 
-                foreach (var e in children)
-                {
-                    var rel = Path.GetRelativePath(source, e.FullName);
-                    var isSubDir = e is DirectoryInfo;
-                    items.Add(new Item(e.FullName, Path.Combine(dest, rel), isSubDir, isSubDir ? 0 : ((FileInfo)e).Length, false, false));
-                    if (isSubDir && !e.Attributes.HasFlag(FileAttributes.ReparsePoint)) pending.Push(e.FullName);
-                }
+                items.Add(new Item(e.Entry.FullPath, Path.Combine(dest, e.RelativePath), e.Entry.IsDirectory, e.Entry.Size, false, false));
             }
         }
 
         return items;
     }
 
+    private static string LinkSkipped(string path, Link link) =>
+        $"{path}: skipped, it is a link (symbolic link or junction) {(link.Target is { } target ? $"to \"{target}\"" : "whose target cannot be read")}. Pollux does not copy or move through links; open the target to copy its contents.";
+
     // ---------------- execution ----------------
 
-    private sealed class RunState(TransferJob job, Func<TransferConflict, Task<ConflictDecision>> ask, long totalBytes, int totalFiles, int chunkSize)
+    private sealed class RunState(TransferJob job, Func<TransferConflict, Task<ConflictDecision>> ask, Origin origin, long totalBytes, int totalFiles, int chunkSize)
     {
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         public TransferJob Job { get; } = job;
         public Func<TransferConflict, Task<ConflictDecision>> Ask { get; } = ask;
+        public Origin Origin { get; } = origin;
         public int ChunkSize { get; } = chunkSize;
         public long DoneBytes { get; set; }
         public int DoneFiles { get; set; }
@@ -203,7 +220,7 @@ public static class TransferRunner
                 if (File.Exists(dirTarget))
                 {
                     // A file is in the way of a folder: never delete it, place the folder next to it ("Keep both").
-                    var renamed = Path.Combine(Path.GetDirectoryName(dirTarget)!, UniqueName(Path.GetDirectoryName(dirTarget)!, Path.GetFileName(dirTarget), isDirectory: true));
+                    var renamed = KeepBothPath(dirTarget, isDirectory: true);
                     s.RenamedTargets.Insert(0, (dirTarget, renamed));
                     dirTarget = renamed;
                 }
@@ -219,7 +236,7 @@ public static class TransferRunner
             if (Directory.Exists(target))
             {
                 // A folder is in the way of a file: never delete the folder, keep both.
-                target = Path.Combine(Path.GetDirectoryName(target)!, UniqueName(Path.GetDirectoryName(target)!, Path.GetFileName(target)));
+                target = KeepBothPath(target, isDirectory: false);
             }
             else if (File.Exists(target))
             {
@@ -235,7 +252,7 @@ public static class TransferRunner
                         s.Report(target);
                         return true;
                     case ConflictChoice.Rename:
-                        target = Path.Combine(Path.GetDirectoryName(target)!, UniqueName(Path.GetDirectoryName(target)!, Path.GetFileName(target)));
+                        target = KeepBothPath(target, isDirectory: false);
                         break;
                 }
 
@@ -325,7 +342,12 @@ public static class TransferRunner
             else
             {
                 await StreamCopyAsync(s, source, temp, target, size, ct).ConfigureAwait(false);
-                ZoneMark.Copy(source, temp); // before the swap and before a read-only attribute could block the write
+                // Before the swap and before a read-only attribute could block the write. The copy is kept without its mark,
+                // but the user is told (S-30): Windows won't warn before opening it, e.g. on exFAT or a share without streams.
+                if (!s.Origin.CarryMark(source, temp))
+                {
+                    s.Job.AddError(Origin.MarkLost(target));
+                }
             }
 
             File.SetCreationTimeUtc(temp, created);
@@ -396,22 +418,11 @@ public static class TransferRunner
 
     private static bool Exists(string path) => File.Exists(path) || Directory.Exists(path);
 
-    private static string CopyName(string folder, string name, bool isDirectory)
+    /// <summary>The keep-both path next to <paramref name="path"/>, whose name is taken: "name (2).ext" and so on.</summary>
+    private static string KeepBothPath(string path, bool isDirectory)
     {
-        var stem = isDirectory ? name : Path.GetFileNameWithoutExtension(name);
-        var ext = isDirectory ? "" : Path.GetExtension(name);
-        var candidate = $"{stem} - Copy{ext}";
-        for (var i = 2; Exists(Path.Combine(folder, candidate)); i++) candidate = $"{stem} - Copy ({i}){ext}";
-        return candidate;
-    }
-
-    public static string UniqueName(string folder, string name, bool isDirectory = false)
-    {
-        var stem = isDirectory ? name : Path.GetFileNameWithoutExtension(name);
-        var ext = isDirectory ? "" : Path.GetExtension(name);
-        var candidate = name;
-        for (var i = 2; Exists(Path.Combine(folder, candidate)); i++) candidate = $"{stem} ({i}){ext}";
-        return candidate;
+        var folder = Path.GetDirectoryName(path)!;
+        return Path.Combine(folder, KeepBoth.Name(Path.GetFileName(path), isDirectory, KeepBoth.TakenIn(folder)));
     }
 
     private static bool SameFolder(string a, string b) =>

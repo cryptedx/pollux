@@ -25,7 +25,7 @@ internal static class CopilotSelfTestCommand
         }
 
         var settingsFile = Path.Combine(PolluxPaths.Current().ConfigDirectory, "settings.json");
-        var cliPath = File.Exists(settingsFile) ? SettingsStore.Load(settingsFile).Settings.Copilot.CliPath : null;
+        var cliPath = File.Exists(settingsFile) ? SettingsDocument.Open(settingsFile).Current.Copilot.CliPath : null;
         var cli = CopilotCliLocator.Locate(cliPath);
         var next = Array.IndexOf(args, Flag) + 1;
         var reportPath = next < args.Length ? args[next] : "copilot-selftest.txt";

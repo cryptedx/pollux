@@ -1,4 +1,6 @@
+using Pollux.Core.Operations;
 using Pollux.Core.ShellNew;
+using Pollux.Core.Tests.Operations;
 
 namespace Pollux.Core.Tests.ShellNew;
 
@@ -110,8 +112,15 @@ public sealed class ShellNewTests
         Assert.AreEqual(absolute, ShellNewTemplates.Resolve(absolute, ["a"], p => p == absolute));
     }
 
+    /// <summary>Creates the file of <paramref name="entry"/> like the "New" menu does: a File Action that keeps both names.</summary>
+    private static async Task<FileActionResult> Create(string dir, ShellNewEntry entry)
+    {
+        var files = new FileActions(new FakeFileShell(new FakeRecycleBin(Path.Combine(dir, "$bin"))), new UndoHistory(), new Transfers());
+        return await files.NewFileAsync(dir, taken => ShellNewCreator.UniqueName(entry, taken), stream => ShellNewCreator.Write(entry, stream));
+    }
+
     [TestMethod]
-    public void CreateWritesEmptyDataAndTemplateAndNeverOverwrites()
+    public async Task CreateWritesEmptyDataAndTemplateAndNeverOverwrites()
     {
         var dir = Directory.CreateTempSubdirectory("shellnew").FullName;
         try
@@ -119,10 +128,10 @@ public sealed class ShellNewTests
             var template = Path.Combine(dir, "template.bin");
             File.WriteAllBytes(template, [9, 8, 7]);
 
-            var empty = ShellNewCreator.Create(dir, new ShellNewEntry(".e", "Empty", ShellNewKind.Empty));
-            var data = ShellNewCreator.Create(dir, new ShellNewEntry(".d", "Data", ShellNewKind.Data, Data: [1, 2, 3]));
-            var copy = ShellNewCreator.Create(dir, new ShellNewEntry(".t", "Tpl", ShellNewKind.Template, template));
-            var copy2 = ShellNewCreator.Create(dir, new ShellNewEntry(".t", "Tpl", ShellNewKind.Template, template));
+            var empty = (await Create(dir, new ShellNewEntry(".e", "Empty", ShellNewKind.Empty))).Paths[0];
+            var data = (await Create(dir, new ShellNewEntry(".d", "Data", ShellNewKind.Data, Data: [1, 2, 3]))).Paths[0];
+            var copy = (await Create(dir, new ShellNewEntry(".t", "Tpl", ShellNewKind.Template, template))).Paths[0];
+            var copy2 = (await Create(dir, new ShellNewEntry(".t", "Tpl", ShellNewKind.Template, template))).Paths[0];
 
             Assert.AreEqual(0, new FileInfo(empty).Length);
             CollectionAssert.AreEqual(new byte[] { 1, 2, 3 }, File.ReadAllBytes(data));
@@ -137,13 +146,13 @@ public sealed class ShellNewTests
     }
 
     [TestMethod]
-    public void FailedTemplateCopyLeavesNoFileBehind()
+    public async Task FailedTemplateCopyLeavesNoFileBehind()
     {
         var dir = Directory.CreateTempSubdirectory("shellnew").FullName;
         try
         {
             var entry = new ShellNewEntry(".t", "Tpl", ShellNewKind.Template, Path.Combine(dir, "nope.bin"));
-            Assert.ThrowsExactly<FileNotFoundException>(() => ShellNewCreator.Create(dir, entry));
+            Assert.AreEqual(FileActionOutcome.Failed, (await Create(dir, entry)).Outcome);
             Assert.AreEqual(0, Directory.GetFiles(dir).Length);
         }
         finally

@@ -1,5 +1,55 @@
 # Changelog
 
+## 1.8.0 — 2026-12-21
+
+### Added
+
+- **Space Map:** `Alt+Shift+S` scans the current folder and shows what takes its space as nested blocks, sized by bytes and coloured by file type. Double-click or the wheel zooms into a folder, `Backspace` zooms out, a click on a type highlights it, `Enter` shows the item in Pollux.
+- **Menus and command center in the title bar:** the ☰ button lists the commands with their keys, sorted into File, Edit, View, Go, Panes, Bookmarks, Tools and Help. The search box in the middle opens the command palette, which starts with the recently used commands. `appearance.menuBar` switches between `compact` (☰, the default), `visible` and `hidden`; `appearance.commandCenter` turns the search box off.
+- **Type to filter:** with `files.typeToFilter` set to `filter`, typing a letter or digit in the file list opens the Filter with that character in it, instead of Explorer-style type-ahead (default: `typeAhead`, unchanged).
+- The Filter selects the first match whenever something matches, so `Enter` opens it at once (also after `Ctrl+F`). `Backspace` in an empty Filter closes it and returns to the list.
+- `Up` and `Down` start the selection in a Pane with nothing selected: `Down` selects the first entry, `Up` the last, in every view mode.
+- *Tab: Move to New Window* also works for the Recycle Bin, This PC, Network, Libraries and servers.
+
+### Changed
+
+- Commands that cannot run in the current location now say why everywhere, also on Home. Context menus no longer offer actions that would only be refused, such as copying a server.
+- Rename and New check names by one rule and explain what is wrong: reserved names such as `CON`, names over 255 characters, and a dot or space at the end.
+- A single click on the tray icon opens the Downloads Stack after the Windows double-click time, so a double-click no longer flashes it.
+- The settings `appearance.density` and `files.singleClickOpen` are gone; they never had an effect. Old settings files still load.
+- **Git status:** changes inside submodules are no longer shown. Partial clones and repositories that use alternates, `core.worktree` or `core.excludesFile` show only the branch.
+- **Inbox:** sorting runs through Pollux's queue, keeps both files on a name clash, and one `Ctrl+Z` in Pollux undoes the whole sort.
+
+### Fixed
+
+- **Settings:** Pollux no longer overwrites a `settings.json` it could not read. Changes then apply to the running session only, and Pollux says so until the file is fixed. An edit you just saved in another editor is kept. `null` means the default everywhere, and errors name the line, or the setting when a value has the wrong type.
+- Bookmarks, chats and other state files with a syntax error are kept as `*.broken`, and a locked file is no longer replaced by an empty one.
+- **Batch rename:** if a failed rename cannot be rolled back completely, Pollux says how many rename steps are left and offers Undo for them.
+- **Undo:** an undo right after a copy or move has finished is no longer refused.
+- **Updates:** packages that were updated leave the list, also after *Update selected as admin*.
+- **Snap:** dragging a Snap out of the Snap Board grip or a Float handed over no file, so every drop target got nothing. Drag-out works again; the Float's gesture is now `Ctrl`+drag, because Explorer read `Alt` as a request for a shortcut and refused the drop.
+- **Snap:** the overlay started with `Print` or `Win+Shift+S` ignored `Esc`, the arrow keys, `Enter` and `C` when the desktop or another app was in front. It takes the keyboard now.
+- **Snap:** the overlay from `Win+Alt+S` closed at once while an empty folder was open. In an empty folder the Pane now takes the keyboard focus, and Paste, `Backspace`, `Tab` and Undo keep working there.
+- **Snap:** the overlay and Floats no longer show a window frame, which had shifted the image by 3 px. A Float at 100 % is sharp and exact, and it zooms down to 10 % instead of stopping at Windows' minimum window size.
+- **Snap Board:** the ruler snaps on the pixel row the pointer is in, so a 90 px bar reads 90 px. The ruler's label stays inside the Snap instead of being cut off near an edge.
+- **Start with Windows:** Pollux only changes an existing `Run` value at start when it is its own or points at an exe that is gone. A second copy (a portable zip, a test clone) no longer takes autostart from the installed Pollux or leaves a value pointing at a deleted exe.
+- *Go: Downloads* follows a Downloads folder that was moved.
+
+### Security
+
+Findings of the security review of 2026-10-25 and its follow-up; details in `SECURITY.md` (S-21 to S-32). Updating is recommended.
+
+- **Copilot Guard Rules:** a redirect without a space (`echo x>C:\path`) is checked like any other write, also when several are chained (S-21). *Allow for this Chat* covers only the tool you allowed (S-22), and an approval belongs to exactly one Chat (S-30). An approval prompt no longer takes the keyboard focus, so an `Enter` you are typing cannot press *Allow*.
+- **Path bar:** autocomplete no longer contacts a server while you type or paste a `\\server` path, except the one the Tab is already on (S-24).
+- **Copy and move** with Pollux's own engine (the default) no longer follow links: a link is skipped with an error instead of copying or deleting what it points to; a move on the same drive moves the link itself (S-29). The **Notes** list leaves links out (S-30).
+- **Mark-of-the-Web:** a mark that cannot be read counts as "from the Internet", and one that cannot be written is reported (S-25, S-30).
+- **Preview:** files on network locations no longer go to Windows preview handlers (S-28).
+- **Git status:** a link inside a Trusted Folder no longer makes git run where it points (S-32), and more risky repository settings are refused.
+- **Updates as admin** run the winget of the installed App Installer package, not the one found on `PATH` (S-31).
+- **Zip and Notes:** entry names with `:` are refused on extraction (S-23); note titles such as `CON` no longer lose the note (S-26).
+- **Admin Instance:** ignores inherited `WEBVIEW2_*` variables.
+- Built with .NET SDK 10.0.403, which fixes GHSA-p3jp-9v83-76w9.
+
 ## 1.7.0 — 2026-10-13
 
 ### Added

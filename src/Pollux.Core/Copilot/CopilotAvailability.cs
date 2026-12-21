@@ -24,10 +24,6 @@ public static class CopilotAvailability
     public static bool AllowsCommand(string commandId, bool available) =>
         available || !IsCopilotCommand(commandId);
 
-    /// <summary>Copilot settings outside the Copilot section (the status bar's quota) are shown only while Copilot is available.</summary>
-    public static bool ShowsSetting(string key, bool available) =>
-        available || !key.Equals("statusBar.copilotQuota", StringComparison.Ordinal);
-
     /// <summary>
     /// The CLI self-test (<c>--copilot-selftest</c>, for CI) bypasses the "Enable Copilot" setting but never runs in the
     /// Admin Instance: an elevated process never starts the Copilot CLI. CI runners (GitHub Actions' Windows images run

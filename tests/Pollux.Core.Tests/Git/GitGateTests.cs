@@ -214,6 +214,72 @@ public sealed class GitGateTests
     }
 
     [TestMethod]
+    public void ALinkInATrustedFolderToARepositoryOutsideShowsOnlyTheBranch()
+    {
+        // A junction in a Trusted Folder that leads into Downloads is Downloads: git must not run there.
+        var evil = Repo(Path.Combine("Downloads", "evil"));
+        var dev = Directory.CreateDirectory(Path.Combine(_root, "dev")).FullName;
+        var link = Path.Combine(dev, "evil");
+        Directory.CreateSymbolicLink(link, evil);
+
+        var result = Gate([dev]).Evaluate(link);
+
+        Assert.AreEqual(GitGateMode.BranchOnly, result.Mode);
+        Assert.AreEqual(link, result.RepoRoot, "the repository is shown where the user is");
+        Assert.IsTrue(result.CanTrust);
+    }
+
+    [TestMethod]
+    public void ALinkElsewhereToATrustedRepositoryRunsStatus()
+    {
+        var repo = Repo(Path.Combine("dev", "app"));
+        var link = Path.Combine(_root, "app-link");
+        Directory.CreateSymbolicLink(link, repo);
+
+        var result = Gate([Path.Combine(_root, "dev")]).Evaluate(link);
+
+        Assert.AreEqual(GitGateMode.RunStatus, result.Mode);
+        Assert.AreEqual(link, result.RepoRoot);
+    }
+
+    [TestMethod]
+    public void ATrustedFolderThatIsALinkTrustsWhereItPoints()
+    {
+        var repo = Repo(Path.Combine("real", "app"));
+        var dev = Path.Combine(_root, "dev");
+        Directory.CreateSymbolicLink(dev, Path.Combine(_root, "real"));
+        var gate = Gate([dev]);
+
+        Assert.AreEqual(GitGateMode.RunStatus, gate.Evaluate(repo).Mode);
+        Assert.AreEqual(GitGateMode.RunStatus, gate.Evaluate(Path.Combine(dev, "app")).Mode);
+    }
+
+    [TestMethod]
+    public void AFolderWhoseLinksCannotBeResolvedIsNotTrusted()
+    {
+        var dev = Directory.CreateDirectory(Path.Combine(_root, "dev")).FullName;
+        Directory.CreateSymbolicLink(Path.Combine(dev, "a"), Path.Combine(dev, "b"));
+        Directory.CreateSymbolicLink(Path.Combine(dev, "b"), Path.Combine(dev, "a"));
+
+        Assert.IsFalse(Gate([dev]).IsTrusted(Path.Combine(dev, "a")));
+        Assert.IsNull(GitGate.AddTrustedFolder([], Path.Combine(dev, "a"), _ => false));
+    }
+
+    [TestMethod]
+    public void TrustingALinkedRepositoryInsideATrustedFolderAddsIt()
+    {
+        var evil = Repo(Path.Combine("Downloads", "evil"));
+        var dev = Directory.CreateDirectory(Path.Combine(_root, "dev")).FullName;
+        var link = Path.Combine(dev, "evil");
+        Directory.CreateSymbolicLink(link, evil);
+
+        var trusted = GitGate.AddTrustedFolder([dev], link, _ => false)!;
+
+        CollectionAssert.AreEqual(new[] { dev, link }, trusted);
+        Assert.AreEqual(GitGateMode.RunStatus, Gate(trusted).Evaluate(link).Mode);
+    }
+
+    [TestMethod]
     public void SanitizeDropsNetworkRelativeAndDuplicateEntries()
     {
         var dev = Path.Combine(_root, "dev");

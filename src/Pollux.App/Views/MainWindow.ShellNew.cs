@@ -1,4 +1,3 @@
-using Pollux.App.Services;
 using Pollux.App.ViewModels;
 using Pollux.Core.ShellNew;
 
@@ -26,40 +25,16 @@ internal sealed partial class MainWindow
 
     private async Task NewFromTemplateAsync(ShellNewEntry entry)
     {
-        if (!Active.Tab.Access.CanModify)
-        {
-            ShowToast("Read-only location");
-            return;
-        }
-
-        if (Active.Folder is not { } dir) return;
-        string path;
-        try
-        {
-            path = await _app.Services.ShellNew.CreateAsync(dir, entry);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            ShowToast(ex.Message);
-            return;
-        }
-
-        _app.Undo.Record(Core.Operations.UndoEntry.NewFile(path, FileUndo.Target(Hwnd)));
+        // The "New" submenu and the template palette call in directly, past Execute.
+        if (!Decide("file.newFromTemplate").Runs || Active.Folder is not { } dir) return;
+        var created = await Files.NewFileAsync(dir, taken => ShellNewCreator.UniqueName(entry, taken), stream => ShellNewCreator.Write(entry, stream));
+        if (!Done(created)) return;
+        var path = created.Paths[0];
         var name = Path.GetFileName(path);
         Active.SelectByName(name);
 
         var renamed = await PromptAsync("Rename", name, selectStem: true);
         if (string.IsNullOrWhiteSpace(renamed) || renamed == name) return;
-        if (renamed.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-        {
-            ShowToast("Invalid file name");
-            return;
-        }
-
-        if (Shell.Rename(Hwnd, path, renamed))
-        {
-            _app.Undo.Record(Core.Operations.UndoEntry.Rename(path, Path.Combine(dir, renamed)));
-            Active.SelectByName(renamed);
-        }
+        if (Done(Files.Rename(path, renamed))) Active.SelectByName(renamed);
     }
 }

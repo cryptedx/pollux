@@ -23,6 +23,7 @@ public partial class App : Application
     private readonly string[] _args;
     private TrayHost? _tray;
     private bool _trayIconShown;
+    private bool? _autostart; // last applied; null until the first ApplyAppSettings
     private SettingsWindow? _settingsWindow;
     private bool _quitting;
     private bool _clipboardAsked;
@@ -82,6 +83,12 @@ public partial class App : Application
 
     /// <summary>"Enable Copilot" is on and this is not the Admin Instance; gates every Copilot entry point.</summary>
     internal bool CopilotAvailable => CopilotAvailability.IsAvailable(Services.Settings.Copilot, MainWindow.IsElevated);
+
+    /// <summary>
+    /// The settings as they apply in this instance: settings.json, with what the Admin Instance ignores replaced
+    /// (ADR 0008, SECURITY.md). A fresh copy on every call; ask it instead of checking for the Admin Instance.
+    /// </summary>
+    internal Core.Settings.EffectiveSettings Effective => Core.Settings.EffectiveSettings.For(Services.Settings, MainWindow.IsElevated);
     internal SearchService Search { get; private set; } = null!;
     internal ClipboardService ClipboardService { get; private set; } = null!;
     internal RecentCommands RecentCommands { get; } = new();
@@ -90,7 +97,7 @@ public partial class App : Application
     /// <summary>All copies and moves of all windows, run one after another.</summary>
     internal Core.Operations.Transfers Transfers { get; } = new();
 
-    /// <summary>Undo and redo of file operations, shared by all windows; queue jobs are recorded when they end (see Launch).</summary>
+    /// <summary>Undo and redo of File Actions, shared by all windows; each window's FileActions records into it.</summary>
     internal Core.Operations.UndoHistory Undo { get; } = new();
     internal DispatcherQueue Dispatcher { get; private set; } = null!;
     internal static App Instance => (App)Current;
@@ -113,7 +120,6 @@ public partial class App : Application
         StartupLog.Mark("onLaunched");
         Dispatcher = DispatcherQueue.GetForCurrentThread();
         Services = new AppServices(Dispatcher);
-        Undo.Follow(Transfers);
         // Cheap: no SDK client and no CLI process until ConnectAsync (first Copilot use).
         Copilot = new CopilotHost(CreateCopilotConnection, CopilotAvailable);
         CopilotMonitor = new CopilotConnectionMonitor(Copilot);
@@ -121,7 +127,7 @@ public partial class App : Application
         ClipboardService = new ClipboardService(Services, Dispatcher);
         ClipboardService.Changed += ExtraFeatures.RefreshClipboardStack;
         Drives.Start(Dispatcher);
-        Theme.Apply(Services.Settings.Appearance.Theme, Services.Settings.Appearance.AccentColor);
+        Theme.Apply(Services.Settings.Appearance.Theme, Effective.Values.Appearance.AccentColor);
         StartupLog.Configure(Services.Paths.LogsDirectory, Services.Settings.App.StartupLog);
         StartupLog.Mark("services");
 
@@ -171,14 +177,19 @@ public partial class App : Application
         if (!CopilotAvailable) CopilotQuotaState.Clear();
         if (MainWindow.IsElevated)
         {
-            // Admin Instance: no tray, no autostart, no hotkeys, no hooks, no clipboard capture.
-            ClipboardService.Apply(elevated: true);
+            // Admin Instance: everything below is off in its Effective Settings (SECURITY.md), and what it changes in
+            // Windows for the user (autostart, Win+V, the desktop) stays as the normal Pollux set it: nothing runs.
+            ClipboardService.Apply(Effective.Values.Clipboard.Enabled);
             ExtraFeatures.ApplySettings(this);
             return;
         }
 
-        try { Autostart.Apply(s.KeepsResident && s.App.StartWithWindows); }
+        // At start Pollux only reconciles a Run value that is its own or orphaned; turning the setting on while it runs
+        // takes the value from another copy too.
+        var autostart = s.KeepsResident && s.App.StartWithWindows;
+        try { Autostart.Apply(autostart, claim: autostart && _autostart == false); }
         catch (UnauthorizedAccessException) { }
+        _autostart = autostart;
 
         // The message window always exists (it owns the global hotkeys); the tray icon only while Pollux stays resident.
         // The Clipboard History keeps Pollux resident, with its tray icon (Pause lives in the tray menu).
@@ -237,7 +248,7 @@ public partial class App : Application
         ApplyWinVTakeover(s.Clipboard.TakeOverWinV);
 
         SnapService.ApplyRetention(this);
-        ClipboardService.Apply(elevated: false);
+        ClipboardService.Apply(Effective.Values.Clipboard.Enabled);
         WireClipboardCommands(s.Clipboard.Enabled);
         if (_tray is not null)
         {
@@ -271,7 +282,7 @@ public partial class App : Application
     /// </summary>
     internal void ShowClipboardStack(MainWindow? window = null)
     {
-        if (MainWindow.IsElevated)
+        if (Effective.Ignores("clipboard.enabled"))
         {
             window?.ShowToast("Clipboard History is off");
             return;
@@ -292,8 +303,7 @@ public partial class App : Application
         _clipboardAsked = true;
         var answer = Native.MessageBoxW(0, "The Clipboard History is off. Turn it on to record what you copy?\n\nPollux then keeps running in the background.", "Pollux", Native.MB_YESNO | Native.MB_ICONQUESTION | Native.MB_SETFOREGROUND | Native.MB_TOPMOST);
         if (answer != Native.IDYES) return;
-        Services.Settings.Clipboard.Enabled = true;
-        Services.SaveSettings();
+        Services.UpdateSettings(s => s.Clipboard.Enabled = true);
         // Finish what the hotkey or --clipboard asked for.
         OpenClipboardStack();
     }
@@ -306,7 +316,7 @@ public partial class App : Application
     /// </summary>
     internal void StartSnap(MainWindow? window = null, SnapMode mode = SnapMode.Area, bool settle = false)
     {
-        if (MainWindow.IsElevated)
+        if (Effective.Ignores("snap.enabled"))
         {
             window?.ShowToast("Snap is not available in the Admin Instance");
             return;
@@ -323,8 +333,7 @@ public partial class App : Application
             _snapAsked = true;
             var answer = Native.MessageBoxW(0, "Snap is off. Turn it on to take screenshots with " + Services.Settings.Snap.GlobalHotkey + "?\n\nPollux then keeps running in the background.", "Pollux", Native.MB_YESNO | Native.MB_ICONQUESTION | Native.MB_SETFOREGROUND | Native.MB_TOPMOST);
             if (answer != Native.IDYES) return;
-            Services.Settings.Snap.Enabled = true;
-            Services.SaveSettings();
+            Services.UpdateSettings(s => s.Snap.Enabled = true);
         }
 
         void Start() => SnapService.Run(this, mode);
@@ -434,7 +443,7 @@ public partial class App : Application
         w.Closed += (_, _) =>
         {
             _windows.Remove(w);
-            if (_windows.Count == 0 && (!Services.Settings.KeepsResident || MainWindow.IsElevated) && !_quitting)
+            if (_windows.Count == 0 && !Effective.Values.KeepsResident && !_quitting)
             {
                 // Not resident: the last window ends the process. Undo hooks and the Win+V takeover like Quit does.
                 _quitting = true;
@@ -470,11 +479,11 @@ public partial class App : Application
     }
 
     /// <summary>The Admin Instance never stays resident: it exists only while its windows are open.</summary>
-    internal bool KeepResident(MainWindow w) => !_quitting && Services.Settings.KeepsResident && !MainWindow.IsElevated;
+    internal bool KeepResident(MainWindow w) => !_quitting && Effective.Values.KeepsResident;
 
     internal void OnWindowClosing(MainWindow w)
     {
-        w.Execute("workspace.autosave");
+        w.AutosaveWorkspace();
         // Session = all visible windows, plus the one being closed.
         Services.Session.Windows = _windows.Where(x => !x.IsHidden || x == w).Select(x => x.ToSession()).ToList();
         Services.SaveSession();

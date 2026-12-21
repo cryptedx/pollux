@@ -55,25 +55,14 @@ public static class PreviewPolicy
         extension.Length > 0 && !Images.Contains(extension) && !WebTypes.ContainsKey(extension) && !TextTypes.Contains(extension);
 
     /// <summary>
-    /// Whether a file whose <c>Zone.Identifier</c> stream holds <paramref name="zoneIdentifier"/> (null: none) may go to a
-    /// shell preview handler. Files from the Internet or Restricted zone (ZoneId 3 or 4) never do, like Explorer since
-    /// its 2025 preview hardening: a handler could follow links in them and leak NTLM credentials. Unreadable zone
-    /// data counts as Internet.
+    /// Whether a file of <paramref name="origin"/> (<see cref="Origins.Origin.Of"/>) may go to a shell preview handler
+    /// (ADR 0009): only from a local place or an Untrusted Place without a mark from the Internet. Files from the Internet
+    /// or Restricted zone never do, like Explorer since its 2025 preview hardening: a handler could follow links in them
+    /// and leak NTLM credentials; a mark that can't be read counts as Internet (S-25). Neither do files on network
+    /// locations, which carry no mark (S-28).
     /// </summary>
-    public static bool AllowsShellHandler(string? zoneIdentifier)
-    {
-        if (zoneIdentifier is null) return true;
-        foreach (var raw in zoneIdentifier.Split('\n'))
-        {
-            var line = raw.Trim();
-            if (!line.StartsWith("ZoneId", StringComparison.OrdinalIgnoreCase)) continue;
-            var eq = line.IndexOf('=', StringComparison.Ordinal);
-            if (eq < 0) return false;
-            return int.TryParse(line[(eq + 1)..].Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var zone) && zone < 3;
-        }
-
-        return false;
-    }
+    public static bool AllowsShellHandler(Origins.FileOrigin origin) =>
+        origin.Kind is Origins.OriginKind.Local or Origins.OriginKind.UntrustedPlace;
 
     /// <summary>The preview mode for a file extension (without dot).</summary>
     public static PreviewMode ModeFor(string extension) =>

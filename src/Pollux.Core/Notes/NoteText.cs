@@ -59,6 +59,7 @@ public static partial class NoteText
         }
 
         var name = Regex.Replace(sb.ToString(), @"\s+", " ").Trim().TrimEnd('.');
+        if (Navigation.WinPath.IsReservedName(name)) name = "";
         if (name.Length > 60) name = name[..60].TrimEnd();
         return (name.Length == 0 ? created.ToString("yyyy-MM-dd_HHmm", System.Globalization.CultureInfo.InvariantCulture) : name) + ".md";
     }

@@ -1,4 +1,5 @@
 using Pollux.Core.Files;
+using Pollux.Core.Origins;
 
 namespace Pollux.Core.Tests.Files;
 
@@ -47,19 +48,18 @@ public sealed class PreviewPolicyTests
     public void OwnViewersWinOverShellHandlersForTheirTypes(string extension, bool expected) =>
         Assert.AreEqual(expected, PreviewPolicy.PrefersShellHandler(extension));
 
+    /// <summary>
+    /// ADR 0009: a handler gets only files from a local place or an Untrusted Place without a mark from the Internet;
+    /// never downloads, files whose mark can't be read now (S-25) or files on network locations (S-28).
+    /// </summary>
     [TestMethod]
-    [DataRow(null, true)]
-    [DataRow("[ZoneTransfer]\r\nZoneId=0\r\n", true)]
-    [DataRow("[ZoneTransfer]\r\nZoneId=1", true)]
-    [DataRow("[ZoneTransfer]\nZoneId=2\nHostUrl=file://server/x", true)]
-    [DataRow("[ZoneTransfer]\r\nZoneId=3\r\nReferrerUrl=https://example.com/\r\nHostUrl=https://example.com/a.docx\r\n", false)]
-    [DataRow("[ZoneTransfer]\r\nzoneid = 4\r\n", false)]
-    [DataRow("[ZoneTransfer]\r\nZoneId=x\r\n", false)]
-    [DataRow("[ZoneTransfer]\r\nZoneId\r\n", false)]
-    [DataRow("garbage", false)]
-    [DataRow("", false)]
-    public void DownloadedFilesNeverGoToShellHandlers(string? zoneIdentifier, bool expected) =>
-        Assert.AreEqual(expected, PreviewPolicy.AllowsShellHandler(zoneIdentifier));
+    [DataRow(OriginKind.Local, true)]
+    [DataRow(OriginKind.UntrustedPlace, true)]
+    [DataRow(OriginKind.Internet, false)]
+    [DataRow(OriginKind.Unknown, false)]
+    [DataRow(OriginKind.Network, false)]
+    public void OnlyLocalFilesWithoutAnInternetMarkGoToShellHandlers(OriginKind kind, bool expected) =>
+        Assert.AreEqual(expected, PreviewPolicy.AllowsShellHandler(new FileOrigin(kind, null)));
 
     private const string FileUrl = "https://pollux.preview/evil.html";
 
@@ -241,6 +241,7 @@ public sealed class PreviewPolicyTests
     [DataRow("https://pollux.assets/preview.html", WebViewKind.CodePreview)]
     [DataRow("https://POLLUX.ASSETS/copilot.html", WebViewKind.CopilotPanel)]
     [DataRow("https://pollux.assets/snap.html", WebViewKind.SnapBoard)]
+    [DataRow("https://pollux.assets/space.html", WebViewKind.SpaceMap)]
     public void OwnPagesAreAcceptedAsMessageSources(string source, WebViewKind view) =>
         Assert.IsTrue(WebViewPolicy.IsOwnSource(source, view));
 
@@ -261,6 +262,8 @@ public sealed class PreviewPolicyTests
     [DataRow("https://pollux.assets/blank.html", WebViewKind.FilePreview)]
     [DataRow("https://pollux.assets/notes.html", WebViewKind.SnapBoard)]
     [DataRow("https://pollux.assets/snap.html", WebViewKind.Notes)]
+    [DataRow("https://pollux.assets/snap.html", WebViewKind.SpaceMap)]
+    [DataRow("https://pollux.assets/space.html", WebViewKind.SnapBoard)]
     public void OtherMessageSourcesAreRejected(string? source, WebViewKind view) =>
         Assert.IsFalse(WebViewPolicy.IsOwnSource(source, view));
 

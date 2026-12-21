@@ -132,23 +132,6 @@ public sealed class VirtualLocationTests
     }
 
     [TestMethod]
-    public void OpenActions()
-    {
-        static FileEntry File(string path, bool dir = false) => new(Path.GetFileName(path), path, dir, 0, default, 0);
-
-        Assert.AreEqual(new OpenAction.Navigate(@"C:\x"), ItemOpen.For(File(@"C:\x", dir: true), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.Launch(@"C:\x.txt"), ItemOpen.For(File(@"C:\x.txt"), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.Navigate(@"C:\a.zip"), ItemOpen.For(File(@"C:\a.zip"), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.Launch(@"C:\a.zip"), ItemOpen.For(File(@"C:\a.zip"), browseZips: false, isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.ExtractAndLaunch(@"C:\a.zip\d\b.txt"), ItemOpen.For(File(@"C:\a.zip\d\b.txt"), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.ExtractAndLaunch(@"C:\a.zip\inner.zip"), ItemOpen.For(File(@"C:\a.zip\inner.zip"), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.Navigate(@"C:\a.zip\d"), ItemOpen.For(File(@"C:\a.zip\d", dir: true), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.InvokeShell("uuid:1"), ItemOpen.For(File("pollux:shell:uuid:1"), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.InvokeShell(@"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{ABC}"), ItemOpen.For(File(@"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0\::{ABC}"), isFile: ZipExists));
-        Assert.AreEqual(new OpenAction.Navigate(@"\\nas"), ItemOpen.For(File(@"\\nas"), isFile: ZipExists));
-    }
-
-    [TestMethod]
     [DataRow("This PC", WinPath.ThisPc)]
     [DataRow("computer", WinPath.ThisPc)]
     [DataRow("shell:MyComputerFolder", WinPath.ThisPc)]

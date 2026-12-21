@@ -1,5 +1,4 @@
 using Microsoft.UI.Dispatching;
-using Pollux.App.Services;
 using Pollux.Copilot.Tools;
 using Pollux.Core.Navigation;
 using Pollux.Core.Operations;
@@ -13,18 +12,16 @@ namespace Pollux.App.Views;
 /// <param name="panes">The window's two Panes (left, right).</param>
 /// <param name="activePane">Index of the active Pane.</param>
 /// <param name="isDual">Whether the right Pane is shown.</param>
-/// <param name="hwnd">Owner of the shell's progress and error dialogs.</param>
+/// <param name="files">The window's File Actions, the same the user's own commands run through.</param>
 /// <param name="addBookmark">Adds a Bookmark (path, name, group); called on the UI thread.</param>
-/// <param name="recordUndo">Records what a file operation did in the undo history, so Ctrl+Z undoes Copilot's changes too.</param>
 /// <remarks>
-/// File operations (ticket 17) use the Windows shell like Pollux's own commands (SHFileOperation, which runs on
-/// IFileOperation): undoable in Explorer, deleting only into the recycle bin (an entry that cannot be recycled gets the
-/// shell's warning instead of vanishing), and a name clash gets a new name instead of replacing anything. A copy or
-/// move reports where each entry really went: the shell's name mappings give the new names of renamed entries.
+/// File operations (ticket 17) are the window's File Actions: checked the same way, recorded for Ctrl+Z, deleting only
+/// into the Recycle Bin (an entry that cannot be recycled gets the shell's warning instead of vanishing). Copies and moves
+/// always go through Pollux's queue, whatever files.operationEngine says, so they never follow a link (S-29); a name
+/// that is taken keeps both instead of replacing anything, and the result names where each entry really went.
 /// </remarks>
 internal sealed class WindowPolluxActions(
-    DispatcherQueue ui, IReadOnlyList<PaneView> panes, Func<int> activePane, Func<bool> isDual, nint hwnd, Action<string, string?, string?> addBookmark,
-    Action<UndoEntry?>? recordUndo = null)
+    DispatcherQueue ui, IReadOnlyList<PaneView> panes, Func<int> activePane, Func<bool> isDual, FileActions files, Action<string, string?, string?> addBookmark)
     : IPolluxFileActions
 {
     public Task<IReadOnlyList<PaneSnapshot>> ReadPanesAsync(CancellationToken cancellationToken) =>
@@ -74,61 +71,28 @@ internal sealed class WindowPolluxActions(
     public async Task<FileOperationResult> RunAsync(FileOperation operation, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(operation);
-        if (await Task.Run(() => operation.Precheck(File.Exists, Directory.Exists), cancellationToken).ConfigureAwait(false) is { } problem)
+        // On the UI thread like the user's own commands: the shell's dialogs belong to this window.
+        var result = await OnUi(() => operation.Kind switch
         {
-            return new(false, [], problem);
-        }
-
-        if (operation.Kind == FileOperationKind.NewFolder)
-        {
-            var folder = operation.Targets[0];
-            await Task.Run(() => Directory.CreateDirectory(folder), cancellationToken).ConfigureAwait(false);
-            recordUndo?.Invoke(UndoEntry.NewFolder(folder));
-            return new(true, [folder], null);
-        }
-
-        return await OnUi(() => Task.FromResult(operation.Kind switch
-        {
-            FileOperationKind.Copy or FileOperationKind.Move => CopyOrMove(operation),
-            FileOperationKind.Rename => Rename(operation),
-            FileOperationKind.Recycle => Recycle(operation),
-            FileOperationKind.AddBookmark => Bookmark(operation),
-            _ => new FileOperationResult(false, [], $"{operation.Kind} is not supported."),
-        }), cancellationToken).ConfigureAwait(false);
+            FileOperationKind.Copy or FileOperationKind.Move => files.Transfer(
+                new TransferRequest(operation.Kind == FileOperationKind.Move ? TransferKind.Move : TransferKind.Copy, operation.Paths, operation.Destination!, ConflictPolicy.Rename),
+                TransferEngine.Pollux),
+            FileOperationKind.Rename => Task.FromResult(files.Rename(operation.Paths[0], operation.Name!)),
+            FileOperationKind.Recycle => Task.FromResult(files.Recycle(operation.Paths, confirm: false)),
+            FileOperationKind.NewFolder => Task.FromResult(files.NewFolder(operation.Paths[0], operation.Name!)),
+            FileOperationKind.AddBookmark => Task.FromResult(Bookmark(operation)),
+            _ => Task.FromResult(new FileActionResult(FileActionOutcome.Refused, [], $"{operation.Kind} is not supported.")),
+        }, cancellationToken).ConfigureAwait(false);
+        return new(result.Ok, result.Paths, result.Error);
     }
 
-    private FileOperationResult CopyOrMove(FileOperation operation)
+    private FileActionResult Bookmark(FileOperation operation)
     {
-        var move = operation.Kind == FileOperationKind.Move;
-        var before = operation.Targets.Where(t => File.Exists(t) || Directory.Exists(t)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var ok = Shell.CopyOrMoveRenamingOnCollision(hwnd, move, operation.Paths, operation.Destination!, out var renamed);
-        recordUndo?.Invoke(UndoEntry.ShellTransfer(move ? TransferKind.Move : TransferKind.Copy, operation.Paths, operation.Destination!, renamed, before.Contains, FileUndo.Target(hwnd)));
-        return Done(ok, operation.TargetsAfter([.. renamed.Select(r => new RenamedEntry(r.OldPath, r.NewPath))]));
+        var path = operation.Paths[0];
+        if (!File.Exists(path) && !Directory.Exists(path)) return new(FileActionOutcome.Refused, [], $"{path} does not exist.");
+        addBookmark(path, operation.Name, operation.Group);
+        return new(FileActionOutcome.Done, [path]);
     }
-
-    private FileOperationResult Rename(FileOperation operation)
-    {
-        var ok = Shell.Rename(hwnd, operation.Paths[0], operation.Name!);
-        if (ok) recordUndo?.Invoke(UndoEntry.Rename(operation.Paths[0], operation.Targets[0]));
-        return Done(ok, operation.Targets);
-    }
-
-    private FileOperationResult Recycle(FileOperation operation)
-    {
-        var since = DateTime.UtcNow;
-        var ok = Shell.Delete(hwnd, operation.Paths, permanent: false, confirm: false);
-        recordUndo?.Invoke(UndoEntry.Recycle(operation.Paths, since, FileUndo.Target(hwnd)));
-        return Done(ok, operation.Paths);
-    }
-
-    private FileOperationResult Bookmark(FileOperation operation)
-    {
-        addBookmark(operation.Paths[0], operation.Name, operation.Group);
-        return new(true, [operation.Paths[0]], null);
-    }
-
-    private static FileOperationResult Done(bool ok, IReadOnlyList<string> paths) =>
-        ok ? new(true, paths, null) : new(false, [], "Windows did not complete the operation (it failed or was cancelled).");
 
     private PaneSnapshot Snapshot(int index, bool active)
     {

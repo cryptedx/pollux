@@ -6,7 +6,7 @@ using Microsoft.UI.Xaml.Media;
 using Pollux.App.Interop;
 using Pollux.App.Services;
 using Pollux.Core.Files;
-using Pollux.Core.Operations;
+using Pollux.Core.Origins;
 using Windows.Foundation;
 using static Pollux.App.Interop.PreviewHandlerInterop;
 
@@ -77,10 +77,11 @@ internal sealed class ShellPreviewHost
 
     /// <summary>
     /// The handler to show <paramref name="path"/> with, or null for Pollux's own preview: none registered, it failed
-    /// before, or the file came from the Internet (zone mark). Reads the registry and the zone stream: call it off the UI thread.
+    /// before, the file came from the Internet (its Mark-of-the-Web, also one that can't be read now) or lies on a network
+    /// location (S-28). Reads the registry, the drive type and the zone stream: call it off the UI thread.
     /// </summary>
     public static Guid? HandlerFor(string extension, string path) =>
-        PreviewPolicy.PrefersShellHandler(extension) && Handlers.Find(extension) is { } clsid && PreviewPolicy.AllowsShellHandler(ZoneMark.Read(path))
+        PreviewPolicy.PrefersShellHandler(extension) && Handlers.Find(extension) is { } clsid && PreviewPolicy.AllowsShellHandler(Origin.System.Of(path))
             ? clsid
             : null;
 

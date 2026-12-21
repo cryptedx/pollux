@@ -62,8 +62,9 @@ public sealed partial class LaunchPlannerTests
         Assert.IsTrue(run.Elevated);
         Assert.IsFalse(run.Hidden);
         Assert.AreEqual(
-            $"& '{Winget}' upgrade --id 'Foo.Bar' --exact --accept-source-agreements --accept-package-agreements; "
-            + $"& '{Winget}' upgrade --id 'Baz-1_x+' --exact --accept-source-agreements --accept-package-agreements; Read-Host 'Done. Press Enter to close'",
+            LaunchPlanner.ResolveWinget + "$failed = 0; "
+            + "& $winget upgrade --id 'Foo.Bar' --exact --accept-source-agreements --accept-package-agreements; if ($LASTEXITCODE -ne 0) { $failed++ }; "
+            + "& $winget upgrade --id 'Baz-1_x+' --exact --accept-source-agreements --accept-package-agreements; if ($LASTEXITCODE -ne 0) { $failed++ }; Read-Host 'Done. Press Enter to close'; exit $failed",
             Script(run));
     }
 
@@ -84,11 +85,16 @@ public sealed partial class LaunchPlannerTests
     }
 
     [TestMethod]
-    public void S15_ElevatedWingetQuotesAWingetPathWithAnApostrophe()
+    public void S31_ElevatedWingetNeverRunsAWingetFoundOnPath()
     {
-        const string odd = @"C:\Users\o'neil\AppData\Local\Microsoft\WindowsApps\winget.exe";
-        var script = Script(Run(LaunchPlanner.Plan(new LaunchIntent.ElevatedWinget(["Foo.Bar"]), Context(odd))));
-        Assert.StartsWith(@"& 'C:\Users\o''neil\", script);
+        // Normal instance, winget.exe in a folder any process of the user can write to: the elevated script must not name it.
+        foreach (var planted in new[] { Winget, @"C:\Users\me\bin\winget.exe", @"C:\Users\o'neil\AppData\Local\Microsoft\WindowsApps\winget.exe" })
+        {
+            var script = Script(Run(LaunchPlanner.Plan(new LaunchIntent.ElevatedWinget(["Foo.Bar"]), Context(planted))));
+            Assert.DoesNotContain(planted, script, planted);
+            StringAssert.Contains(script, "Get-AppxPackage -Name Microsoft.DesktopAppInstaller");
+            StringAssert.Contains(script, "& $winget upgrade --id 'Foo.Bar'");
+        }
     }
 
     [TestMethod]

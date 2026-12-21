@@ -192,7 +192,7 @@ internal sealed partial class NotesWindow : Window
         var list = new List<NoteInfo>();
         try
         {
-            foreach (var file in Directory.EnumerateFiles(Folder, "*.md", SearchOption.AllDirectories))
+            foreach (var file in NoteFiles.Enumerate(Folder))
             {
                 try
                 {

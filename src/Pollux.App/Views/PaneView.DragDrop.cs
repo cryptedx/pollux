@@ -36,9 +36,12 @@ public sealed partial class PaneView
         CrashLog.Trace($"drag start pane {Index}: {paths.Count} items");
         // Recycled entries leave the bin only through Restore.
         if (paths.Count == 0 || Tab.IsRecycleBin) { e.Cancel = true; return; }
-        if (IsCopyOutOnly(paths))
+        // A server is never dragged out; zip entries and shell items are copied out (ItemVerbs.Copy).
+        var plan = ItemVerbs.Copy(paths);
+        if (plan is CopyPlan.Refuse) { e.Cancel = true; return; }
+        if (plan is not CopyPlan.Files)
         {
-            StartCopyOutDrag(e, paths);
+            StartCopyOutDrag(e, paths, plan);
             return;
         }
 
@@ -60,9 +63,8 @@ public sealed partial class PaneView
     /// Items without a file of their own (entries of a zip, a phone's files): only copied out. Pollux's own drop targets copy
     /// them out directly; another app gets them extracted or copied to the temp folder when it asks at drop time.
     /// </summary>
-    private void StartCopyOutDrag(DragItemsStartingEventArgs e, List<string> paths)
+    private void StartCopyOutDrag(DragItemsStartingEventArgs e, List<string> paths, CopyPlan plan)
     {
-        if (!Tab.Access.CanCopyOut || paths.Any(p => Locations.ServerOf(p) is not null)) { e.Cancel = true; return; }
         e.Data.RequestedOperation = DataPackageOperation.Copy;
         e.Data.Properties.Add(SourcePathsKey, string.Join('\n', paths));
         e.Data.Properties.Add(CopyOutKey, true);
@@ -71,14 +73,10 @@ public sealed partial class PaneView
         e.Data.SetDataProvider(StandardDataFormats.StorageItems, async request =>
         {
             var deferral = request.GetDeferral();
-            try { request.SetData(await StorageItemsFor(await VirtualLocations.MaterializeAsync(owner, paths, confirm))); }
+            try { request.SetData(await StorageItemsFor(await VirtualLocations.MaterializeAsync(owner, plan, paths, confirm))); }
             finally { deferral.Complete(); }
         });
     }
-
-    /// <summary>Whether these items of the shown location have no file of their own: anything in a zip, shell items without a path.</summary>
-    internal bool IsCopyOutOnly(IReadOnlyList<string> paths) =>
-        Tab.Kind == LocationKind.Zip || paths.Any(p => Locations.IsShell(p) || Locations.ServerOf(p) is not null);
 
     internal static async Task<List<IStorageItem>> StorageItemsFor(IEnumerable<string> paths)
     {

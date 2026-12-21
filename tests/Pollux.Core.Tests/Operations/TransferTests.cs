@@ -1,4 +1,6 @@
 using Pollux.Core.Operations;
+using Pollux.Core.Origins;
+using Pollux.Core.Tests.Origins;
 
 namespace Pollux.Core.Tests.Operations;
 
@@ -236,18 +238,20 @@ public sealed class TransferTests
 
     private const string InternetZone = "[ZoneTransfer]\r\nZoneId=3\r\nHostUrl=https://example.invalid/a.txt\r\n";
 
+    private static readonly WindowsMachine Windows = new();
+
     [TestMethod]
     public async Task CopyKeepsTheInternetZoneMark()
     {
         // S-10: a downloaded file copied by Pollux's engine must keep its Mark-of-the-Web.
         if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Zone streams exist only on Windows (NTFS).");
         var src = Path.Combine(Src, "a.txt");
-        if (!ZoneMark.Write(src, InternetZone)) Assert.Inconclusive("The temp folder does not support alternate data streams.");
+        if (!Windows.WriteZone(src, InternetZone)) Assert.Inconclusive("The temp folder does not support alternate data streams.");
 
         var job = await Run(TransferKind.Copy, [src], Dst);
 
         Assert.AreEqual(TransferState.Completed, job.State);
-        Assert.AreEqual(InternetZone, ZoneMark.Read(Path.Combine(Dst, "a.txt")));
+        Assert.AreEqual(InternetZone, Windows.ReadZone(Path.Combine(Dst, "a.txt")).Text);
     }
 
     [TestMethod]
@@ -256,7 +260,7 @@ public sealed class TransferTests
         // S-10: replacing an existing file must carry the source's mark onto the replacement.
         if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Zone streams exist only on Windows (NTFS).");
         var src = Path.Combine(Src, "a.txt");
-        if (!ZoneMark.Write(src, InternetZone)) Assert.Inconclusive("The temp folder does not support alternate data streams.");
+        if (!Windows.WriteZone(src, InternetZone)) Assert.Inconclusive("The temp folder does not support alternate data streams.");
         File.SetAttributes(src, FileAttributes.ReadOnly);
         File.WriteAllText(Path.Combine(Dst, "a.txt"), "old");
 
@@ -266,7 +270,7 @@ public sealed class TransferTests
         File.SetAttributes(Path.Combine(Dst, "a.txt"), FileAttributes.Normal);
         Assert.AreEqual(TransferState.Completed, job.State);
         Assert.AreEqual("aaa", File.ReadAllText(Path.Combine(Dst, "a.txt")));
-        Assert.AreEqual(InternetZone, ZoneMark.Read(Path.Combine(Dst, "a.txt")));
+        Assert.AreEqual(InternetZone, Windows.ReadZone(Path.Combine(Dst, "a.txt")).Text);
     }
 
     [TestMethod]
@@ -275,18 +279,7 @@ public sealed class TransferTests
         var job = await Run(TransferKind.Copy, [Path.Combine(Src, "a.txt")], Dst);
 
         Assert.AreEqual(TransferState.Completed, job.State);
-        Assert.IsNull(ZoneMark.Read(Path.Combine(Dst, "a.txt")));
-    }
-
-    [TestMethod]
-    public void ZoneMarkIsANoOpOffWindows()
-    {
-        if (OperatingSystem.IsWindows()) Assert.Inconclusive("Covers non-Windows behaviour only.");
-        var file = Path.Combine(Src, "a.txt");
-
-        Assert.IsFalse(ZoneMark.Write(file, InternetZone));
-        Assert.IsNull(ZoneMark.Read(file));
-        Assert.AreEqual(1, Directory.GetFiles(Src).Length, "no stray 'a.txt:Zone.Identifier' file may appear");
+        Assert.AreEqual(ZoneMark.None, Windows.ReadZone(Path.Combine(Dst, "a.txt")));
     }
 
     [TestMethod]
@@ -296,6 +289,168 @@ public sealed class TransferTests
         Assert.IsTrue(TransferRunner.UsesWindowsCopy(FileAttributes.Encrypted | FileAttributes.Archive, isWindows: true));
         Assert.IsFalse(TransferRunner.UsesWindowsCopy(FileAttributes.Archive, isWindows: true));
         Assert.IsFalse(TransferRunner.UsesWindowsCopy(FileAttributes.Encrypted, isWindows: false));
+    }
+
+    // ---------------- S-29: links are never followed ----------------
+
+    private string Outside => Path.Combine(_root.FullName, "outside");
+
+    /// <summary>A secret outside the copied tree, like <c>..\..\.ssh\id_rsa</c>.</summary>
+    private string Secret()
+    {
+        Directory.CreateDirectory(Outside);
+        var secret = Path.Combine(Outside, "id_rsa");
+        File.WriteAllText(secret, "SECRET");
+        return secret;
+    }
+
+    private static void FileLink(string link, string target)
+    {
+        try
+        {
+            File.CreateSymbolicLink(link, target);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Inconclusive("Symbolic links need Developer Mode or admin rights here: " + ex.Message);
+        }
+    }
+
+    private static void FolderLink(string link, string target)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(link, target);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Inconclusive("Symbolic links need Developer Mode or admin rights here: " + ex.Message);
+        }
+    }
+
+    [TestMethod]
+    public async Task CopyOfAFileLinkDoesNotCopyTheLinkTarget()
+    {
+        var link = Path.Combine(Src, "notes.txt");
+        FileLink(link, Secret());
+
+        var job = await Run(TransferKind.Copy, [link], Dst);
+
+        Assert.AreEqual(TransferState.Completed, job.State);
+        Assert.IsFalse(File.Exists(Path.Combine(Dst, "notes.txt")), "the secret must not be written to the target");
+        Assert.AreEqual(1, job.Errors.Count);
+        StringAssert.Contains(job.Errors[0], "link");
+    }
+
+    [TestMethod]
+    public async Task FileLinkInsideACopiedFolderIsSkipped()
+    {
+        FileLink(Path.Combine(Src, "folder", "notes.txt"), Secret());
+
+        var job = await Run(TransferKind.Copy, [Path.Combine(Src, "folder")], Dst);
+
+        Assert.AreEqual(TransferState.Completed, job.State);
+        Assert.IsTrue(File.Exists(Path.Combine(Dst, "folder", "b.txt")), "the rest of the tree is copied");
+        Assert.IsFalse(File.Exists(Path.Combine(Dst, "folder", "notes.txt")), "the secret must not be written to the target");
+        Assert.AreEqual(1, job.Errors.Count);
+    }
+
+    [TestMethod]
+    public async Task TopLevelFolderLinkIsNotEntered()
+    {
+        Secret();
+        var link = Path.Combine(Src, "linked");
+        FolderLink(link, Outside);
+
+        var job = await Run(TransferKind.Copy, [link], Dst);
+
+        Assert.AreEqual(TransferState.Completed, job.State);
+        Assert.IsFalse(Directory.Exists(Path.Combine(Dst, "linked")));
+        Assert.AreEqual(1, job.Errors.Count);
+    }
+
+    [TestMethod]
+    public async Task MovingAFolderLinkThatMustBeCopiedDeletesNothingInTheLinkTarget()
+    {
+        // An existing folder of the same name rules out the rename, like a move to another volume: copy, then delete.
+        var secret = Secret();
+        var link = Path.Combine(Src, "linked");
+        FolderLink(link, Outside);
+        Directory.CreateDirectory(Path.Combine(Dst, "linked"));
+
+        var job = await Run(TransferKind.Move, [link], Dst);
+
+        Assert.AreEqual(TransferState.Completed, job.State);
+        Assert.AreEqual("SECRET", File.ReadAllText(secret), "nothing in the link target may be deleted");
+        Assert.IsFalse(File.Exists(Path.Combine(Dst, "linked", "id_rsa")));
+        Assert.IsNotNull(new DirectoryInfo(link).LinkTarget, "the link itself stays where it was");
+        Assert.AreEqual(1, job.Errors.Count);
+    }
+
+    [TestMethod]
+    public async Task MovingAFolderWithAFolderLinkInsideKeepsTheLinkTargetAndTheSource()
+    {
+        var secret = Secret();
+        var link = Path.Combine(Src, "folder", "linked");
+        FolderLink(link, Outside);
+        Directory.CreateDirectory(Path.Combine(Dst, "folder"));
+
+        var job = await Run(TransferKind.Move, [Path.Combine(Src, "folder")], Dst);
+
+        Assert.AreEqual(TransferState.Completed, job.State);
+        Assert.AreEqual("SECRET", File.ReadAllText(secret));
+        Assert.IsTrue(File.Exists(Path.Combine(Dst, "folder", "b.txt")));
+        Assert.IsFalse(Directory.Exists(Path.Combine(Dst, "folder", "linked")));
+        Assert.IsNotNull(new DirectoryInfo(link).LinkTarget, "the skipped link and its folder stay at the source");
+        Assert.AreEqual(1, job.Errors.Count);
+    }
+
+    [TestMethod]
+    public async Task SameVolumeMoveOfALinkRenamesOnlyTheLink()
+    {
+        var secret = Secret();
+        var link = Path.Combine(Src, "linked");
+        FolderLink(link, Outside);
+
+        var job = await Run(TransferKind.Move, [link], Dst);
+
+        Assert.AreEqual(TransferState.Completed, job.State);
+        Assert.AreEqual(0, job.Errors.Count);
+        Assert.IsNotNull(new DirectoryInfo(Path.Combine(Dst, "linked")).LinkTarget, "the link was moved, not its contents");
+        Assert.AreEqual("SECRET", File.ReadAllText(secret));
+    }
+
+    // ---------------- S-30: a lost Mark-of-the-Web is reported ----------------
+
+    [TestMethod]
+    public async Task FailedZoneMarkCopyIsReportedAndTheFileIsKept()
+    {
+        var machine = new FakeMachine();
+        machine.Zones[Path.Combine(Src, "a.txt")] = ZoneMark.Of(InternetZone);
+        machine.WithoutStreams.Add(Dst);
+        var job = new TransferJob(new TransferRequest(TransferKind.Copy, [Path.Combine(Src, "a.txt")], Dst, ConflictPolicy.Ask));
+
+        await TransferRunner.RunAsync(job, _ => Always(ConflictChoice.Skip), machine.Origin, 1024 * 1024, CancellationToken.None);
+
+        Assert.AreEqual(TransferState.Completed, job.State);
+        Assert.AreEqual("aaa", File.ReadAllText(Path.Combine(Dst, "a.txt")));
+        CollectionAssert.AreEqual(new[] { Origin.MarkLost(Path.Combine(Dst, "a.txt")) }, job.Errors.ToArray());
+    }
+
+    // S-25 for copies: a mark an indexer or the browser holds open is not lost silently.
+    [TestMethod]
+    public async Task ACopyOfAFileWhoseMarkCannotBeReadNowGetsTheInternetZone()
+    {
+        var machine = new FakeMachine();
+        machine.Zones[Path.Combine(Src, "a.txt")] = ZoneMark.Locked;
+        var job = new TransferJob(new TransferRequest(TransferKind.Copy, [Path.Combine(Src, "a.txt")], Dst, ConflictPolicy.Ask));
+
+        await TransferRunner.RunAsync(job, _ => Always(ConflictChoice.Skip), machine.Origin, 1024 * 1024, CancellationToken.None);
+
+        Assert.AreEqual(0, job.Errors.Count);
+        // The mark goes onto the partial file before it takes the target's name (the fake does not follow the rename).
+        var copied = machine.Zones.Single(z => z.Key.StartsWith(Dst, StringComparison.OrdinalIgnoreCase));
+        Assert.AreEqual(OriginKind.Internet, machine.Origin.Of(copied.Key).Kind);
     }
 
     private static bool CanList(string folder)

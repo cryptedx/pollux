@@ -15,6 +15,7 @@ internal static unsafe partial class Native
     public const int WM_LBUTTONDBLCLK = 0x0203;
     public const int WM_RBUTTONUP = 0x0205;
     public const int WM_CONTEXTMENU = 0x007B;
+    public const int WM_TIMER = 0x0113;
     public static readonly nint HWND_MESSAGE = -3;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -60,6 +61,16 @@ internal static unsafe partial class Native
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool SetForegroundWindow(nint hwnd);
+
+    [LibraryImport("user32.dll")]
+    public static partial nuint SetTimer(nint hwnd, nuint id, uint elapseMs, nint timerProc);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool KillTimer(nint hwnd, nuint id);
+
+    [LibraryImport("user32.dll")]
+    public static partial uint GetDoubleClickTime();
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -193,6 +204,18 @@ internal static unsafe partial class Native
 
     [LibraryImport("user32.dll")]
     public static partial uint SendInput(uint count, INPUT* inputs, int size);
+
+    /// <summary>
+    /// SetForegroundWindow for a window opened from a key the low-level hook took: unlike a RegisterHotKey press, that
+    /// gives Pollux no right to take the foreground from another process, so Windows refuses it. An empty mouse input
+    /// first (no move, no button) makes Pollux the process with the last input, which Windows accepts.
+    /// </summary>
+    public static bool TakeForeground(nint hwnd)
+    {
+        var input = new INPUT { type = 0 };
+        SendInput(1, &input, sizeof(INPUT));
+        return SetForegroundWindow(hwnd);
+    }
 
     // ---- shell ----
     [StructLayout(LayoutKind.Sequential)]
@@ -402,6 +425,14 @@ internal static unsafe partial class Native
     [LibraryImport("kernel32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool CloseHandle(nint handle);
+
+    // ---- folder listing with file ids (Space Map: hard links count once) ----
+    public const uint FILE_LIST_DIRECTORY = 1, FILE_SHARE_DELETE = 4, FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+    public const int FileIdExtdDirectoryInfo = 19, FileIdExtdDirectoryRestartInfo = 20;
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetFileInformationByHandleEx(nint file, int infoClass, void* buffer, uint size);
 
     // ---- network & removable drives ----
     [StructLayout(LayoutKind.Sequential)]

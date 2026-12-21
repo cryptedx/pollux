@@ -4,7 +4,8 @@ using Pollux.Core.ShellNew;
 namespace Pollux.App.Services;
 
 /// <summary>
-/// The "New" menu's file types from the registry (Word document, Bitmap, ...), cached. Both calls do blocking I/O: await them (they run on the thread pool).
+/// The "New" menu's file types from the registry (Word document, Bitmap, ...), cached. Reading them is blocking I/O: await
+/// <see cref="EntriesAsync"/> (it runs on the thread pool). The files are created by File Actions (FileActions.NewFileAsync).
 /// </summary>
 internal sealed class ShellNewService
 {
@@ -22,9 +23,6 @@ internal sealed class ShellNewService
         _catalog.Invalidate();
         Loaded = null;
     }
-
-    /// <summary>Creates the file for <paramref name="entry"/> in <paramref name="directory"/> and returns its full path; throws IOException/UnauthorizedAccessException.</summary>
-    public Task<string> CreateAsync(string directory, ShellNewEntry entry) => ShellNewCreator.CreateAsync(directory, entry);
 
     private static string? ResolveTemplate(string fileName) => ShellNewTemplates.Resolve(
         fileName,

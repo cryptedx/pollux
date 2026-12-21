@@ -63,7 +63,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBar);
         VersionText.Text = RunningVersion.Label;
-        Root.Loaded += (_, _) => Root.XamlRoot.Changed += (_, _) => UpdateVersionPassthrough();
+        Root.Loaded += (_, _) => Root.XamlRoot.Changed += (_, _) => UpdateTitleBarPassthrough();
         ToolTipService.SetToolTip(VersionText, $"Pollux {RunningVersion.Number}{(RunningVersion.Commit is { } c ? $" ({c})" : "")} · click to copy");
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "pollux.ico"));
         AppWindow.Closing += AppWindow_Closing;
@@ -82,9 +82,11 @@ internal sealed partial class MainWindow : Window, IPaneHost
         Pane2.Initialize(this, session.Panes.ElementAtOrDefault(1) ?? new PaneSession());
         _activePane = Math.Clamp(session.ActivePane, 0, 1);
         ApplySettings();
+        ShowSettingsError();
         Services.SettingsChanged += OnSettingsChanged;
         Services.FolderViewsChanged += OnFolderViewsChanged;
         Services.PlacesChanged += RenderSidebar;
+        Services.PlacesChanged += OnMenusChanged;
         Drives.Changed += OnDrivesChanged;
 
         _statsTimer = new DispatcherTimerLite(DispatcherQueue, TimeSpan.FromSeconds(Math.Max(1, Services.Settings.StatusBar.RefreshSeconds)), UpdateStats);
@@ -108,6 +110,8 @@ internal sealed partial class MainWindow : Window, IPaneHost
         {
             SetActivePane(_activePane);
             UpdateStats();
+            // After the first frame: building the menu bar would otherwise delay the window.
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, OnMenusChanged);
         };
     }
 
@@ -180,6 +184,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
         Services.SettingsChanged -= OnSettingsChanged;
         Services.FolderViewsChanged -= OnFolderViewsChanged;
         Services.PlacesChanged -= RenderSidebar;
+        Services.PlacesChanged -= OnMenusChanged;
         Drives.Changed -= OnDrivesChanged;
         UpdatesWindow.ResultChanged -= OnUpdatesChanged;
         _app.CopilotQuotaState.Changed -= OnCopilotQuotaChanged;
@@ -207,6 +212,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
         Interop.Native.SetForegroundWindow(Hwnd);
         Active.FocusList();
         _statsTimer.Start();
+        ShowSettingsError();
     }
 
     /// <summary>Opens <paramref name="folder"/> in a new Tab of the active Pane.</summary>
@@ -216,6 +222,15 @@ internal sealed partial class MainWindow : Window, IPaneHost
     public void Reveal(string path)
     {
         if (Path.GetDirectoryName(path) is { } dir) Active.Navigate(dir, Path.GetFileName(path));
+    }
+
+    /// <summary>Opens <paramref name="folder"/> in the active Pane.</summary>
+    public void Navigate(string folder) => Active.Navigate(folder);
+
+    /// <summary>View: Space Map of the current folder; not of the selection, which a freshly opened folder always has.</summary>
+    private void ShowSpaceMap(PaneView p)
+    {
+        if (p.Folder is { } folder) SpaceMapWindow.Show(_app, folder);
     }
 
     private void OnUpdatesChanged() => DispatcherQueue.TryEnqueue(() =>
@@ -262,16 +277,22 @@ internal sealed partial class MainWindow : Window, IPaneHost
         ShowToast("Copied " + RunningVersion, 2);
     }
 
-    // The title bar is a drag region; the version label needs a passthrough rect to receive clicks.
-    private void VersionText_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateVersionPassthrough();
+    // The title bar is a drag region; the version label, the menus and the command center need passthrough rects to receive clicks.
+    private void TitleBarPart_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateTitleBarPassthrough();
 
-    private void UpdateVersionPassthrough()
+    private void UpdateTitleBarPassthrough()
     {
         if (VersionText.XamlRoot is not { } root || VersionText.ActualWidth == 0) return;
         var scale = root.RasterizationScale;
-        var b = VersionText.TransformToVisual(null).TransformBounds(new Windows.Foundation.Rect(0, 0, VersionText.ActualWidth, VersionText.ActualHeight));
-        var rect = new RectInt32((int)Math.Round(b.X * scale), (int)Math.Round(b.Y * scale), (int)Math.Ceiling(b.Width * scale), (int)Math.Ceiling(b.Height * scale));
-        InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, [rect]);
+        var rects = new List<RectInt32>();
+        foreach (var part in (FrameworkElement[])[VersionText, MenuHost, CommandCenterBox])
+        {
+            if (part.Visibility != Visibility.Visible || part.ActualWidth == 0) continue;
+            var b = part.TransformToVisual(null).TransformBounds(new Windows.Foundation.Rect(0, 0, part.ActualWidth, part.ActualHeight));
+            rects.Add(new RectInt32((int)Math.Round(b.X * scale), (int)Math.Round(b.Y * scale), (int)Math.Ceiling(b.Width * scale), (int)Math.Ceiling(b.Height * scale)));
+        }
+
+        InputNonClientPointerSource.GetForWindowId(AppWindow.Id).SetRegionRects(NonClientRegionKind.Passthrough, [.. rects]);
     }
 
     // ---------------- settings & theme ----------------
@@ -281,9 +302,20 @@ internal sealed partial class MainWindow : Window, IPaneHost
         ApplySettings();
         foreach (var p in _panes) p.ApplySettings();
         CompareSettingsChanged();
+        OnMenusChanged();
         _terminal?.SetTheme();
         _copilotPanel?.SetTheme();
-        if (Services.SettingsError is { } err) ShowToast("Settings error: " + err, 6);
+        ShowSettingsError();
+    }
+
+    /// <summary>
+    /// Tells about a settings.json or keybindings.json Pollux could not read or save. Queued, so it replaces the toast
+    /// of the command whose change was not saved.
+    /// </summary>
+    private void ShowSettingsError()
+    {
+        if ((Services.SettingsError ?? Services.KeybindingsError) is not { } error) return;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => ShowToast(error, 10));
     }
 
     private void OnFolderViewsChanged()
@@ -294,7 +326,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
     private void ApplySettings()
     {
         var s = Services.Settings;
-        Theme.Apply(s.Appearance.Theme, IsElevated ? "#e5484d" : s.Appearance.AccentColor);
+        Theme.Apply(s.Appearance.Theme, _app.Effective.Values.Appearance.AccentColor);
         Theme.PushAccentToResources();
         Root.RequestedTheme = Theme.Current;
         SystemBackdrop = s.Appearance.Mica ? new MicaBackdrop() : null;
@@ -765,11 +797,20 @@ internal sealed partial class MainWindow : Window, IPaneHost
             return;
         }
 
+        if (!inText && chord.Value.Modifiers == KeyModifiers.None && chord.Value.Key is "up" or "down"
+            && Active.StartSelection(focused as DependencyObject, chord.Value.Key == "down"))
+        {
+            e.Handled = true;
+            return;
+        }
+
         if (!inText && chord.Value.Modifiers is KeyModifiers.None or KeyModifiers.Shift && chord.Value.Key.Length == 1 && focused is ListViewItem or ListView)
         {
             e.Handled = true;
             var c = chord.Value.Key[0];
-            Active.TypeAhead(chord.Value.Modifiers == KeyModifiers.Shift ? char.ToUpperInvariant(c) : c);
+            if (chord.Value.Modifiers == KeyModifiers.Shift) c = char.ToUpperInvariant(c);
+            if (TypeToFilter.OpensFilter(Services.Settings.Files.TypeToFilter, c, Active.Tab.IsHome, Active.IsSearchActive)) Active.TypeIntoFilter(c);
+            else Active.TypeAhead(c);
         }
     }
 
@@ -779,30 +820,33 @@ internal sealed partial class MainWindow : Window, IPaneHost
         if (Active.IsFilterFocused) keys.Add("filterFocused");
         // Folder Search keys apply in its boxes and the result list, not while editing the path.
         if (Active.IsSearchActive && (focused is not TextBox || Active.IsSearchFocused)) keys.Add("searchActive");
-        if (focused is ListViewItem or ListView) keys.Add("listFocused");
+        // A Pane itself has the focus when its folder is empty (PaneView.FocusList).
+        if (focused is ListViewItem or ListView or PaneView) keys.Add("listFocused");
         if (focused is TextBox) keys.Add("inputFocused");
         return Context.Of([.. keys]);
     }
 
     // ---------------- commands ----------------
 
+    /// <summary>What the command gate sees of <paramref name="pane"/>.</summary>
+    private CommandSituation Situation(PaneView pane) => new(pane.Tab.Kind, pane.HasSearchResults, pane.SelectedPaths, _app.CopilotAvailable);
+
+    /// <summary>The command gate's answer for <paramref name="commandId"/> in the active Pane; a refusal shows its toast.</summary>
+    private CommandDecision Decide(string commandId)
+    {
+        var decision = CommandGate.Decide(commandId, Situation(Active));
+        if (decision.Refusal is { } refusal) ShowToast(refusal);
+        return decision;
+    }
+
+    /// <summary>Whether the command gate lets <paramref name="commandId"/> run in the active Pane; context menus leave out the rest.</summary>
+    public bool Allows(string commandId) => CommandGate.Allows(commandId, Situation(Active));
+
     public void Execute(string id)
     {
-        if (!CopilotAvailability.AllowsCommand(id, _app.CopilotAvailable)) return;
+        if (Decide(id).Id is not { } decided) return;
+        id = decided;
         var p = Active;
-        if (Core.Recycle.RecycleBinCommands.Route(id, p.Tab.IsRecycleBin) is not { } routed)
-        {
-            ShowToast(p.Tab.IsRecycleBin ? "Not available in the Recycle Bin" : "Only in the Recycle Bin");
-            return;
-        }
-
-        id = routed;
-        if ((LocationCommands.Refusal(id, p.Tab.Kind) ?? LocationCommands.VolumeRefusal(id, p.SelectedPaths)) is { } refusal)
-        {
-            ShowToast(refusal);
-            return;
-        }
-
         var command = CommandRegistry.Parse(id);
         switch (command.Kind)
         {
@@ -829,12 +873,13 @@ internal sealed partial class MainWindow : Window, IPaneHost
             case "search.cancel": p.CancelOrCloseSearch(); break;
             case "search.revealInFolder": p.RevealSearchResult(); break;
             case "view.toggleDual" or "view.toggleDualAlt": ToggleDual(); break;
-            case "view.toggleSidebar": _sidebar = !_sidebar; if (_sidebar && !Services.Settings.Sidebar.Visible) { Services.Settings.Sidebar.Visible = true; Services.SaveSettings(); } ApplyLayout(); RenderSidebar(); break;
-            case "view.toggleHidden": Services.Settings.Files.ShowHidden = !Services.Settings.Files.ShowHidden; Services.SaveSettings(); ShowToast(Services.Settings.Files.ShowHidden ? "Showing hidden files" : "Hiding hidden files"); break;
-            case "view.toggleStatusBar": Services.Settings.StatusBar.Visible = !Services.Settings.StatusBar.Visible; Services.SaveSettings(); break;
-            case "view.toggleTheme": Services.Settings.Appearance.Theme = (ThemeMode)(((int)Services.Settings.Appearance.Theme + 1) % 3); Services.SaveSettings(); ShowToast("Theme: " + Services.Settings.Appearance.Theme); break;
+            case "view.toggleSidebar": _sidebar = !_sidebar; if (_sidebar && !Services.Settings.Sidebar.Visible) Services.UpdateSettings(s => s.Sidebar.Visible = true); ApplyLayout(); RenderSidebar(); break;
+            case "view.toggleHidden": Services.UpdateSettings(s => s.Files.ShowHidden = !s.Files.ShowHidden); ShowToast(Services.Settings.Files.ShowHidden ? "Showing hidden files" : "Hiding hidden files"); break;
+            case "view.toggleStatusBar": Services.UpdateSettings(s => s.StatusBar.Visible = !s.StatusBar.Visible); break;
+            case "view.toggleTheme": Services.UpdateSettings(s => s.Appearance.Theme = (ThemeMode)(((int)s.Appearance.Theme + 1) % 3)); ShowToast("Theme: " + Services.Settings.Appearance.Theme); break;
             case "view.refresh": p.Refresh(); break;
             case "view.calculateFolderSizes": p.CalculateFolderSizes(); break;
+            case "view.spaceMap": ShowSpaceMap(p); break;
             case "view.sortName": p.SetSort(SortColumn.Name); break;
             case "view.sortModified": p.SetSort(SortColumn.Modified); break;
             case "view.sortSize": p.SetSort(SortColumn.Size); break;
@@ -897,19 +942,19 @@ internal sealed partial class MainWindow : Window, IPaneHost
             case "file.open": p.OpenSelected(); break;
             case "file.preview": TogglePreview(); break;
             case "copilot.togglePanel": ToggleCopilotPanel(); break;
-            case "view.togglePreviewPane": Services.Settings.Preview.PaneVisible = !Services.Settings.Preview.PaneVisible; Services.SaveSettings(); break;
+            case "view.togglePreviewPane": Services.UpdateSettings(s => s.Preview.PaneVisible = !s.Preview.PaneVisible); break;
             case "file.openWith": _ = OpenWithAsync(p); break;
             case "file.openExternal": p.OpenSelectedExternally(); break;
             case "file.rename": _ = RenameAsync(); break;
             case "file.batchRename": _ = BatchRenameAsync(); break;
             case "file.delete": Delete(permanent: false); break;
             case "file.deletePermanent": Delete(permanent: true); break;
-            case "file.copy": _ = p.IsCopyOutOnly(p.SelectedPaths) ? CopyOutToClipboardAsync(p) : SetClipboardAsync(move: false); break;
+            case "file.copy": CopyOrCopyOut(p, toOther: false); break;
             case "file.cut": _ = SetClipboardAsync(move: true); break;
             case "file.paste": _ = PasteAsync(); break;
             case "edit.undo": RunUndo(redo: false); break;
             case "edit.redo": RunUndo(redo: true); break;
-            case "file.copyToOther": if (p.IsCopyOutOnly(p.SelectedPaths)) CopyOutToOther(p); else TransferToOther(move: false); break;
+            case "file.copyToOther": CopyOrCopyOut(p, toOther: true); break;
             case "file.moveToOther": TransferToOther(move: true); break;
             case "file.newFolder": _ = NewItemAsync(folder: true); break;
             case "file.newFile": _ = NewItemAsync(folder: false); break;
@@ -949,7 +994,6 @@ internal sealed partial class MainWindow : Window, IPaneHost
             case "integration.copilot": ShowLaunchError(Shell.OpenInCopilot(p.SelectedPaths.FirstOrDefault(Directory.Exists) ?? TerminalFolder(), Services.Settings.Integration.CopilotAppCommand)); break;
             case "recent.clear": Services.Recent.Clear(); Services.PlacesUpdated(); break;
             case "workspace.switch": ShowPalette(PaletteMode.Workspaces); break;
-            case "workspace.autosave": SaveWorkspace(); break;
             case "workspace.saveAs": _ = SaveWorkspaceAsAsync(); break;
             case "workspace.save": if (_workspace is null) _ = SaveWorkspaceAsAsync(); else { SaveWorkspace(); ShowToast("Workspace saved: " + _workspace.Name); } break;
             case "workspace.rename": _ = RenameWorkspaceAsync(); break;
@@ -1072,7 +1116,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
         CopilotPane.Visibility = _copilotPanelOpen ? Visibility.Visible : Visibility.Collapsed;
         CopilotPaneColumn.Width = _copilotPanelOpen ? new GridLength(CopilotPanelWidth) : new GridLength(0);
         if (_copilotPanelOpen) _copilotPanel ??= new CopilotPanel(CopilotPane, _app, () => { _copilotPanelOpen = false; ApplyCopilotPanel(); }, CopilotContext,
-            new WindowPolluxActions(DispatcherQueue, _panes, () => _activePane, () => _dual, Hwnd, AddBookmark, _app.Undo.Record), PickFolderAsync);
+            new WindowPolluxActions(DispatcherQueue, _panes, () => _activePane, () => _dual, Files, AddBookmark), PickFolderAsync);
     }
 
     /// <summary>A folder dialog owned by this window (Copilot Working Folder); null when cancelled.</summary>
@@ -1120,26 +1164,37 @@ internal sealed partial class MainWindow : Window, IPaneHost
     private bool _closed;
     private bool _transferUiPending;
 
+    private Core.Operations.FileActions? _files;
+
+    /// <summary>The File Actions of this window: checked, run through the Windows shell or the queue, recorded for Undo.</summary>
+    internal Core.Operations.FileActions Files => _files ??= new(new WindowsFileShell(Hwnd), _app.Undo, _app.Transfers);
+
+    /// <summary>Toasts why a File Action is not done, unless Windows already showed it; returns whether it was done.</summary>
+    private bool Done(Core.Operations.FileActionResult result, int seconds = 5)
+    {
+        if (result.Outcome is Core.Operations.FileActionOutcome.Refused or Core.Operations.FileActionOutcome.Failed) ShowToast(result.Error!, seconds);
+        return result.Ok;
+    }
+
     /// <summary>Copies or moves through Pollux's queue (progress in the status bar), or through Windows when configured.</summary>
     public void Transfer(bool move, IReadOnlyList<string> sources, string targetDirectory)
     {
         if (sources.Count == 0) return;
-        if (string.Equals(Services.Settings.Files.OperationEngine, "windows", StringComparison.OrdinalIgnoreCase))
-        {
-            // Names taken before the shell ran: an entry that replaced or merged into one of them is not undoable.
-            var before = sources.Select(s => Path.Combine(targetDirectory, Path.GetFileName(s.TrimEnd('\\'))))
-                .Where(t => File.Exists(t) || Directory.Exists(t)).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            IReadOnlyList<(string OldPath, string NewPath)> renamed;
-            if (move) Shell.Move(Hwnd, sources, targetDirectory, out renamed);
-            else Shell.Copy(Hwnd, sources, targetDirectory, out renamed);
-            _app.Undo.Record(Core.Operations.UndoEntry.ShellTransfer(
-                move ? Core.Operations.TransferKind.Move : Core.Operations.TransferKind.Copy, sources, targetDirectory, renamed, before.Contains, FileUndo.Target(Hwnd)));
-            foreach (var p in _panes) p.Refresh();
-            return;
-        }
-
+        var windows = string.Equals(Services.Settings.Files.OperationEngine, Core.Operations.OperationEngine.Windows, StringComparison.OrdinalIgnoreCase);
         var request = new Core.Operations.TransferRequest(move ? Core.Operations.TransferKind.Move : Core.Operations.TransferKind.Copy, sources, targetDirectory, Services.Settings.Files.ConflictPolicy);
-        _app.Transfers.Enqueue(request, AskConflictAsync);
+        var running = Files.Transfer(request, windows ? Core.Operations.TransferEngine.Windows : Core.Operations.TransferEngine.Pollux, AskConflictAsync);
+        // Refusals and the shell's copy are over when the call returns; a queued job reports its own end (OnTransferFinished).
+        if (!running.IsCompletedSuccessfully) return;
+        var result = running.Result;
+        if (windows)
+        {
+            Done(result);
+            foreach (var p in _panes) p.Refresh();
+        }
+        else if (result.Outcome == Core.Operations.FileActionOutcome.Refused)
+        {
+            Done(result);
+        }
     }
 
     /// <summary>Called from the transfer worker; shows one conflict dialog at a time on this window.</summary>
@@ -1359,21 +1414,28 @@ internal sealed partial class MainWindow : Window, IPaneHost
 
     // ---------------- native context menu ----------------
 
-    /// <summary>The full Windows context menu for the selection (or the current folder), at the mouse position.</summary>
+    /// <summary>
+    /// The full Windows context menu for the selection (or the shown location), at the mouse position: the file menu in a
+    /// folder, the shell's for items of a shell folder or a server, by parsing name (<see cref="ItemVerbs.WindowsMenu"/>).
+    /// </summary>
     public void ShowShellMenu()
     {
-        if (!Active.Tab.Access.IsFileSystem && !Active.Tab.IsRecycleBin && !Active.Tab.IsHome)
+        var plan = ItemVerbs.WindowsMenu(Active.SelectedPaths, Active.Tab.Location);
+        if (plan is WindowsMenuPlan.Refuse refused)
         {
-            ShowVirtualShellMenu(Active);
+            if (refused.Text is { } text) ShowToast(text);
             return;
         }
 
-        var paths = Active.SelectedPaths;
-        if (paths.Count == 0 && Active.Folder is { } f) paths = [f];
-        if (paths.Count == 0) return;
         Interop.Native.GetCursorPos(out var pt);
         var extended = KeyInput.IsDown(Windows.System.VirtualKey.Shift);
-        if (Interop.ShellContextMenu.Show(Hwnd, paths, pt.X, pt.Y, extended)) Active.Refresh();
+        var changed = plan switch
+        {
+            WindowsMenuPlan.FileMenu files => Interop.ShellContextMenu.Show(Hwnd, files.Paths, pt.X, pt.Y, extended),
+            WindowsMenuPlan.ShellMenu shell => Interop.ShellNamespace.ShowContextMenu(Hwnd, shell.Items, pt.X, pt.Y, extended),
+            _ => false,
+        };
+        if (changed) Active.Refresh();
     }
 
     // ---------------- preview ----------------
@@ -1397,7 +1459,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
         _preview.MaxText = Services.Settings.Preview.MaxTextMegabytes * 1024L * 1024;
         PreviewOverlay.Visibility = Visibility.Visible;
         var pane = Active;
-        _ = ShowPreviewAsync(_preview, pane, item, () => PreviewOverlay.Visibility == Visibility.Visible && pane == Active);
+        _ = ShowPreviewAsync(_preview, item, () => PreviewOverlay.Visibility == Visibility.Visible && pane == Active);
     }
 
     /// <summary>Debounced: arrowing through a list only renders the item you stop on.</summary>
@@ -1438,7 +1500,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
 
         _previewPane.MaxText = Services.Settings.Preview.MaxTextMegabytes * 1024L * 1024;
         var path = item.Path;
-        _ = ShowPreviewAsync(_previewPane, Active, item, () => string.Equals(_previewPanePath, path, StringComparison.OrdinalIgnoreCase));
+        _ = ShowPreviewAsync(_previewPane, item, () => string.Equals(_previewPanePath, path, StringComparison.OrdinalIgnoreCase));
     }
 
     private void ClosePreview()
@@ -1460,7 +1522,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
                 if (Active.SelectedItems.FirstOrDefault() is { } next && _preview is { } quickLook)
                 {
                     var pane = Active;
-                    _ = ShowPreviewAsync(quickLook, pane, next, () => PreviewOverlay.Visibility == Visibility.Visible && pane.SelectedItems.FirstOrDefault() == next);
+                    _ = ShowPreviewAsync(quickLook, next, () => PreviewOverlay.Visibility == Visibility.Visible && pane.SelectedItems.FirstOrDefault() == next);
                 }
                 return true;
             case Windows.System.VirtualKey.Enter:
@@ -1473,6 +1535,9 @@ internal sealed partial class MainWindow : Window, IPaneHost
     }
 
     // ---------------- workspaces ----------------
+
+    /// <summary>Keeps the open Workspace's layout when the window closes (the App calls it, it is no command).</summary>
+    internal void AutosaveWorkspace() => SaveWorkspace();
 
     private void SaveWorkspace()
     {
@@ -1574,32 +1639,23 @@ internal sealed partial class MainWindow : Window, IPaneHost
     {
         var paths = Active.SelectedPaths;
         if (paths.Count == 0) return;
-        var confirm = permanent ? Services.Settings.Files.ConfirmPermanentDelete : Services.Settings.Files.ConfirmDelete;
         var index = Active.VisibleItems.ToList().FindIndex(i => i.Path == paths[0]);
-        var since = DateTime.UtcNow;
-        if (Shell.Delete(Hwnd, paths, permanent, confirm))
+        var result = permanent
+            ? Files.DeletePermanently(paths, Services.Settings.Files.ConfirmPermanentDelete)
+            : Files.Recycle(paths, Services.Settings.Files.ConfirmDelete);
+        if (Done(result))
         {
             if (!permanent) RefreshRecycleBins();
             var next = Active.VisibleItems.Where(i => !paths.Contains(i.Path)).ElementAtOrDefault(Math.Max(0, index));
             if (next is not null) Active.SelectByName(next.Entry.Name);
             else Active.Refresh();
         }
-
-        // Also after a partial delete; a permanent delete cannot be undone and is never recorded.
-        if (!permanent) _app.Undo.Record(Core.Operations.UndoEntry.Recycle(paths, since, FileUndo.Target(Hwnd)));
     }
 
-    /// <summary>Undoes (or redoes) the newest file operation of any window; not while the queue still copies or moves.</summary>
+    /// <summary>Undoes (or redoes) the newest File Action of any window; not while the queue still copies or moves.</summary>
     private void RunUndo(bool redo)
     {
-        if (_app.Transfers.IsBusy)
-        {
-            ShowToast("Wait until the running copy or move has finished");
-            return;
-        }
-
-        var target = FileUndo.Target(Hwnd);
-        var result = redo ? _app.Undo.Redo(target) : _app.Undo.Undo(target);
+        var result = redo ? Files.Redo() : Files.Undo();
         if (result.Ok)
         {
             foreach (var p in _panes) p.Refresh();
@@ -1640,6 +1696,7 @@ internal sealed partial class MainWindow : Window, IPaneHost
         {
             string? selectName = null;
             var skipped = 0;
+            var unmarked = 0;
             if (compress)
             {
                 selectName = Path.GetFileName(Pollux.Core.Archives.ZipArchiver.Compress(paths, folder, progress, cts.Token));
@@ -1653,11 +1710,12 @@ internal sealed partial class MainWindow : Window, IPaneHost
                     var result = Pollux.Core.Archives.ZipArchiver.Extract(zip, target, progress,
                         confirm: breach => AskExtractLimitAsync(breach).GetAwaiter().GetResult(), ct: cts.Token);
                     skipped += result.SkippedUnsafe + result.SkippedExisting;
+                    unmarked += result.ZoneMarkFailed;
                     if (!here && selectName is null) selectName = Path.GetFileName(target);
                 }
             }
 
-            return (selectName, skipped);
+            return (selectName, skipped, unmarked);
         }, cts.Token).ContinueWith(t => DispatcherQueue.TryEnqueue(() =>
         {
             _archiveCts = null;
@@ -1667,8 +1725,11 @@ internal sealed partial class MainWindow : Window, IPaneHost
             else if (t.Exception?.GetBaseException() is { } ex) ShowToast(ex.Message, 6);
             else
             {
-                var (name, skippedCount) = t.Result;
-                ShowToast((compress ? "Created " : "Extracted ") + name + (skippedCount > 0 ? $" ({skippedCount} skipped)" : ""), skippedCount > 0 ? 6 : 3);
+                var (name, skippedCount, unmarkedCount) = t.Result;
+                // S-30: files that lost the archive's Mark-of-the-Web open without the download warning.
+                var unmarkedNote = unmarkedCount > 0 ? "; " + Pollux.Core.Origins.Origin.MarkLost(unmarkedCount) : "";
+                ShowToast((compress ? "Created " : "Extracted ") + name + (skippedCount > 0 ? $" ({skippedCount} skipped)" : "") + unmarkedNote,
+                    skippedCount > 0 || unmarkedCount > 0 ? 6 : 3);
                 if (pane.Folder == folder) { pane.Refresh(); }
             }
         }));
@@ -1726,13 +1787,15 @@ internal sealed partial class MainWindow : Window, IPaneHost
     private void TransferToOther(bool move)
     {
         var paths = Active.SelectedPaths;
-        if (paths.Count == 0 || Other.Folder is not { } target)
-        {
-            ShowToast(_dual ? "Other pane shows no folder" : "Dual pane is off (Ctrl+<)");
-            return;
-        }
+        if (paths.Count > 0 && OtherPaneFolder() is { } target) Transfer(move, paths, target);
+    }
 
-        Transfer(move, paths, target);
+    /// <summary>The folder of the other Pane, the target of F5 and F6; null with a toast when it shows none.</summary>
+    private string? OtherPaneFolder()
+    {
+        if (Other.Folder is { } folder) return folder;
+        ShowToast(_dual ? "Other pane shows no folder" : "Dual pane is off (Ctrl+<)");
+        return null;
     }
 
     private async Task SetClipboardAsync(bool move)
@@ -1769,63 +1832,40 @@ internal sealed partial class MainWindow : Window, IPaneHost
         if (move) Clipboard.Clear();
     }
 
-    /// <summary>Ctrl+V with text or an image (and no files) on the clipboard: creates a .txt or .png in the folder.</summary>
+    /// <summary>Ctrl+V with text or an image (and no files) on the clipboard: creates a .txt or .png in the folder, never replacing a file.</summary>
     private async Task PasteClipAsFileAsync(DataPackageView content, string target)
     {
         try
         {
-            string name;
+            Func<Func<string, bool>, string> pickName;
+            byte[] bytes;
+            var now = DateTime.Now;
             if (content.Contains(StandardDataFormats.Text))
             {
                 var text = await content.GetTextAsync();
                 if (string.IsNullOrWhiteSpace(text)) return;
-                var now = DateTime.Now;
-                name = await CreateNewFileAsync(target, exists => Pollux.Core.Clipboard.ClipFileName.ForText(text, now, exists), System.Text.Encoding.UTF8.GetBytes(text));
+                pickName = taken => Pollux.Core.Clipboard.ClipFileName.ForText(text, now, taken);
+                bytes = System.Text.Encoding.UTF8.GetBytes(text);
             }
             else if (content.Contains(StandardDataFormats.Bitmap))
             {
-                var png = await ClipboardImage.ToPngAsync(content);
-                var now = DateTime.Now;
-                name = await CreateNewFileAsync(target, exists => Pollux.Core.Clipboard.ClipFileName.ForImage(now, exists), png);
+                pickName = taken => Pollux.Core.Clipboard.ClipFileName.ForImage(now, taken);
+                bytes = await ClipboardImage.ToPngAsync(content);
             }
             else
             {
                 return;
             }
 
-            _app.Undo.Record(Core.Operations.UndoEntry.NewFile(Path.Combine(target, name), FileUndo.Target(Hwnd)));
+            var result = await Files.NewFileAsync(target, pickName, stream => stream.Write(bytes));
+            if (!Done(result)) return;
+            var name = Path.GetFileName(result.Paths[0]);
             Active.SelectByName(name);
             ShowToast("Created " + name);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
         {
             ShowToast(ex.Message);
-        }
-    }
-
-    /// <summary>
-    /// Writes <paramref name="bytes"/> to a new file named by <paramref name="pickName"/> (given an "exists" check) and returns
-    /// the name. Never overwrites: the file is created with <see cref="FileMode.CreateNew"/>, and when another process created
-    /// that name in the meantime, the next keep-both name is tried.
-    /// </summary>
-    private static async Task<string> CreateNewFileAsync(string target, Func<Func<string, bool>, string> pickName, byte[] bytes)
-    {
-        var taken = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        bool Exists(string n) => taken.Contains(n) || File.Exists(Path.Combine(target, n)) || Directory.Exists(Path.Combine(target, n));
-        for (var attempt = 0; ; attempt++)
-        {
-            var name = pickName(Exists);
-            var path = Path.Combine(target, name);
-            try
-            {
-                await using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, useAsync: true);
-                await stream.WriteAsync(bytes);
-                return name;
-            }
-            catch (IOException) when (attempt < 10 && (File.Exists(path) || Directory.Exists(path)))
-            {
-                taken.Add(name);
-            }
         }
     }
 
@@ -1842,97 +1882,31 @@ internal sealed partial class MainWindow : Window, IPaneHost
         var item = sel[0];
         var name = await PromptAsync("Rename", item.Entry.Name, selectStem: !item.IsDirectory);
         if (string.IsNullOrWhiteSpace(name) || name == item.Entry.Name) return;
-        if (name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-        {
-            ShowToast("Invalid file name");
-            return;
-        }
-
-        if (Shell.Rename(Hwnd, item.Path, name))
-        {
-            _app.Undo.Record(Core.Operations.UndoEntry.Rename(item.Path, Path.Combine(Path.GetDirectoryName(item.Path)!, name)));
-            Active.SelectByName(name);
-        }
+        if (Done(Files.Rename(item.Path, name))) Active.SelectByName(name);
     }
 
     private async Task BatchRenameAsync()
     {
         var sel = Active.SelectedItems;
         if (sel.Count < 2 || Active.Folder is not { } dir) return;
-        if (Active.HasSearchResults)
-        {
-            // Result names are bare, but the results live in different folders: the folder-based plan would hit other files.
-            ShowToast("Batch rename is not available for search results");
-            return;
-        }
 
-        string PathOf(string name) => Path.Combine(dir, name);
-        bool Exists(string name) => File.Exists(PathOf(name)) || Directory.Exists(PathOf(name));
-        var plan = await BatchRenameDialog.ShowAsync(Content.XamlRoot, [.. sel.Select(i => new Core.Files.RenameSource(i.Entry.Name, i.IsDirectory))], Exists);
+        var plan = await BatchRenameDialog.ShowAsync(Content.XamlRoot, [.. sel.Select(i => new Core.Files.RenameSource(i.Entry.Name, i.IsDirectory))], KeepBoth.TakenIn(dir));
         Active.FocusList();
         if (plan is null) return;
 
-        var done = new List<Core.Files.RenameStep>();
-        try
-        {
-            foreach (var step in plan.Steps(Exists))
-            {
-                if (Directory.Exists(PathOf(step.From))) Directory.Move(PathOf(step.From), PathOf(step.To));
-                else File.Move(PathOf(step.From), PathOf(step.To));
-                done.Add(step);
-            }
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // Undo what already happened so a half-renamed batch never stays behind.
-            foreach (var step in Enumerable.Reverse(done))
-            {
-                try
-                {
-                    if (Directory.Exists(PathOf(step.To))) Directory.Move(PathOf(step.To), PathOf(step.From));
-                    else File.Move(PathOf(step.To), PathOf(step.From));
-                }
-                catch (Exception inner) when (inner is IOException or UnauthorizedAccessException) { }
-            }
-
-            ShowToast("Rename failed: " + ex.Message + " (changes were rolled back)", 6);
-            Active.Refresh();
-            return;
-        }
-
-        var renamed = plan.Items.Count(i => i.IsChanged);
-        _app.Undo.Record(Core.Operations.UndoEntry.BatchRename(dir, done, renamed));
+        var result = Files.RenameAll(dir, plan);
         Active.Refresh();
-        ShowToast($"Renamed {renamed} items");
+        if (Done(result, seconds: 8)) ShowToast($"Renamed {result.Paths.Count} items");
     }
 
     private async Task NewItemAsync(bool folder)
     {
         if (Active.Folder is not { } dir) return;
-        var suggested = folder ? Shell.UniqueName(dir, "New folder") : Shell.UniqueName(dir, "new", ".txt");
+        var suggested = folder ? KeepBoth.Numbered("New folder", "", KeepBoth.TakenIn(dir)) : KeepBoth.Numbered("new", ".txt", KeepBoth.TakenIn(dir));
         var name = await PromptAsync(folder ? "New folder" : "New file", suggested, selectStem: !folder);
         if (string.IsNullOrWhiteSpace(name)) return;
-        try
-        {
-            var path = Path.Combine(dir, name);
-            if (folder)
-            {
-                var existed = Directory.Exists(path);
-                Directory.CreateDirectory(path);
-                if (!existed) _app.Undo.Record(Core.Operations.UndoEntry.NewFolder(path));
-            }
-            else if (!File.Exists(path))
-            {
-                await File.WriteAllTextAsync(path, "");
-                _app.Undo.Record(Core.Operations.UndoEntry.NewFile(path, FileUndo.Target(Hwnd)));
-            }
-
-            Active.SelectByName(name);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            ShowToast(ex.Message);
-        }
+        var result = folder ? Files.NewFolder(dir, name) : await Files.NewFileAsync(dir, name);
+        if (Done(result)) Active.SelectByName(name);
     }
 
     /// <summary>Creates a shortcut, symlink or junction for the selection. Symlinks and junctions go to the other pane when dual pane is on.</summary>
@@ -2154,9 +2128,12 @@ internal sealed partial class MainWindow : Window, IPaneHost
             _ = SearchFilesAsync(q, matches);
         }
 
+        // Empty, the command palette lists every command under its menu (the menu bar's structure) to browse.
+        if (_paletteMode == PaletteMode.Commands && q.Length == 0) matches = GroupedCommandItems();
+
         PaletteList.ItemsSource = matches;
-        PaletteList.SelectedIndex = matches.Count > 0 ? 0 : -1;
-        PaletteFooter.Text = _paletteMode switch { PaletteMode.Commands => $"{matches.Count} commands · Enter run · Esc close", PaletteMode.Workspaces => $"{matches.Count} workspaces · Enter switch · Esc close", PaletteMode.Templates => $"{matches.Count} templates · Enter create · Esc close", _ => $"{matches.Count} results · Enter open · Ctrl+Enter open in other pane" };
+        PaletteList.SelectedIndex = matches.FindIndex(i => !i.IsHeader);
+        PaletteFooter.Text = _paletteMode switch { PaletteMode.Commands => $"{matches.Count(i => !i.IsHeader)} commands · Enter run · Esc close", PaletteMode.Workspaces => $"{matches.Count} workspaces · Enter switch · Esc close", PaletteMode.Templates => $"{matches.Count} templates · Enter create · Esc close", _ => $"{matches.Count} results · Enter open · Ctrl+Enter open in other pane" };
     }
 
     private async Task SearchFilesAsync(string query, List<PaletteItem> baseItems)
@@ -2195,17 +2172,17 @@ internal sealed partial class MainWindow : Window, IPaneHost
                 break;
             case Windows.System.VirtualKey.Down:
                 e.Handled = true;
-                if (count > 0) PaletteList.SelectedIndex = (PaletteList.SelectedIndex + 1) % count;
+                if (count > 0) PaletteList.SelectedIndex = NextPaletteRow(+1);
                 PaletteList.ScrollIntoView(PaletteList.SelectedItem);
                 break;
             case Windows.System.VirtualKey.Up:
                 e.Handled = true;
-                if (count > 0) PaletteList.SelectedIndex = (PaletteList.SelectedIndex - 1 + count) % count;
+                if (count > 0) PaletteList.SelectedIndex = NextPaletteRow(-1);
                 PaletteList.ScrollIntoView(PaletteList.SelectedItem);
                 break;
             case Windows.System.VirtualKey.Enter:
                 e.Handled = true;
-                if (PaletteList.SelectedItem is PaletteItem item)
+                if (PaletteList.SelectedItem is PaletteItem { IsHeader: false } item)
                 {
                     var ctrl = KeyInput.IsDown(Windows.System.VirtualKey.Control);
                     var shift = KeyInput.IsDown(Windows.System.VirtualKey.Shift);
@@ -2227,11 +2204,21 @@ internal sealed partial class MainWindow : Window, IPaneHost
 
     private void PaletteList_ItemClick(object sender, ItemClickEventArgs e)
     {
-        if (e.ClickedItem is PaletteItem item)
+        if (e.ClickedItem is PaletteItem { IsHeader: false } item)
         {
             HidePalette();
             item.Run();
         }
+    }
+
+    /// <summary>The next row up or down, wrapping around and skipping group titles.</summary>
+    private int NextPaletteRow(int step)
+    {
+        if (PaletteList.ItemsSource is not IList<PaletteItem> items || !items.Any(i => !i.IsHeader)) return -1;
+        var i = PaletteList.SelectedIndex;
+        do i = (i + step + items.Count) % items.Count;
+        while (items[i].IsHeader);
+        return i;
     }
 
     private void PaletteOverlay_Tapped(object sender, TappedRoutedEventArgs e) => HidePalette();
@@ -2260,7 +2247,8 @@ internal sealed class DispatcherTimerLite
 internal static class KnownFolders
 {
     public static string Profile => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-    public static string Downloads => Path.Combine(Profile, "Downloads");
+    /// <summary>The Downloads folder wherever it was moved (<see cref="Pollux.Core.Origins.Origin.Downloads"/>).</summary>
+    public static string Downloads => Pollux.Core.Origins.Origin.System.Downloads ?? Path.Combine(Profile, "Downloads");
     public static string Desktop => Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
     public static string Documents => Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
 }

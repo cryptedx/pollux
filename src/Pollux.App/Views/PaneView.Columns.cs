@@ -62,11 +62,12 @@ public sealed partial class PaneView
         }
 
         var cs = layout.ToSettings();
-        var s = Settings.Files;
-        s.Columns = cs.Columns;
-        s.ColumnOrder = cs.Order;
-        s.ColumnWidths = cs.Widths;
-        _host.Services.SaveSettings();
+        _host.Services.UpdateSettings(s =>
+        {
+            s.Files.Columns = cs.Columns;
+            s.Files.ColumnOrder = cs.Order;
+            s.Files.ColumnWidths = cs.Widths;
+        });
     }
 
     /// <summary>Cell titles with the sort arrow; search results are in found order, so they show none.</summary>

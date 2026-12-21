@@ -61,10 +61,12 @@ internal sealed class ClipboardService
     /// <summary>The Clipboard History, loaded from disk on first use (waits for a load started by <see cref="Apply"/>).</summary>
     public ClipboardHistory History => Keeper.History;
 
-    /// <summary>Starts or stops listening after a settings change. Called with elevated=true from the Admin Instance, which never captures.</summary>
-    public void Apply(bool elevated)
+    /// <summary>
+    /// Starts or stops listening after a settings change; <paramref name="on"/> is clipboard.enabled as it applies in this
+    /// instance (always off in the Admin Instance, which never captures).
+    /// </summary>
+    public void Apply(bool on)
     {
-        var on = Settings.Enabled && !elevated;
         if (on && _listener is null)
         {
             // Decrypting a large history takes a while: load in the background; the first use of History waits for it.
@@ -90,8 +92,7 @@ internal sealed class ClipboardService
     public void SetPaused(bool paused)
     {
         if (Settings.Paused == paused) return;
-        Settings.Paused = paused;
-        _services.SaveSettings();
+        _services.UpdateSettings(s => s.Clipboard.Paused = paused);
     }
 
     /// <summary>Clear History: removes every Clip except the Kept Clips.</summary>

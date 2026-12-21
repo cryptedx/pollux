@@ -17,7 +17,7 @@ namespace Pollux.App.Views;
 
 /// <summary>
 /// A Float: one Snap kept on screen in a borderless, always-on-top window. Drag moves it, the wheel zooms, Ctrl+wheel
-/// changes its opacity, T makes it click-through (Snap: Release Floats undoes that), Alt+drag drags the file out,
+/// changes its opacity, T makes it click-through (Snap: Release Floats undoes that), Ctrl+drag drags the file out,
 /// double-click opens it in the Snap Board, Esc or a middle click closes it. Floats are not restored after a restart.
 /// </summary>
 internal sealed partial class FloatWindow : Window
@@ -47,6 +47,7 @@ internal sealed partial class FloatWindow : Window
         p.SetBorderAndTitleBar(false, false);
         AppWindow.SetPresenter(p);
         AppWindow.IsShownInSwitchers = false;
+        FramelessWindow.RemoveFrame(Hwnd);
 
         _surface = new FloatSurface(this);
         Content = _surface;
@@ -112,12 +113,15 @@ internal sealed partial class FloatWindow : Window
         if (layered) Native.SetLayeredWindowAttributes(Hwnd, 0, (byte)Math.Round(_opacity * 255), Native.LWA_ALPHA);
     }
 
-    /// <summary>The Float's content: the image and a thin frame. A control so it can take keys.</summary>
+    /// <summary>
+    /// The Float's content: the image over the whole window and a thin frame drawn on top of its outermost pixels,
+    /// so at 100 % the picture is pixel for pixel what was captured. A control so it can take keys.
+    /// </summary>
     private sealed partial class FloatSurface : UserControl
     {
         private readonly FloatWindow _owner;
         private readonly Image _image = new() { Stretch = Stretch.Fill };
-        private readonly Border _frame = new() { BorderThickness = new Thickness(1) };
+        private readonly Border _frame = new() { BorderThickness = new Thickness(1), IsHitTestVisible = false };
         private PointInt32? _grab;
         private PointInt32 _origin;
 
@@ -127,8 +131,7 @@ internal sealed partial class FloatWindow : Window
             IsTabStop = true;
             UseSystemFocusVisuals = false;
             ProtectedCursor = InputSystemCursor.Create(InputSystemCursorShape.SizeAll);
-            _frame.Child = _image;
-            Content = _frame;
+            Content = new Grid { Children = { _image, _frame } };
             PointerPressed += OnPressed;
             PointerMoved += OnMoved;
             PointerReleased += OnReleased;
@@ -158,7 +161,7 @@ internal sealed partial class FloatWindow : Window
             }
 
             if (!props.IsLeftButtonPressed) return;
-            if ((e.KeyModifiers & VirtualKeyModifiers.Menu) != 0)
+            if ((e.KeyModifiers & VirtualKeyModifiers.Control) != 0)
             {
                 _ = StartDragAsync(e.GetCurrentPoint(this));
                 return;
@@ -213,7 +216,7 @@ internal sealed partial class FloatWindow : Window
             e.Handled = true;
         }
 
-        /// <summary>Alt+drag: the Snap's own file when it has one, else a temporary PNG.</summary>
+        /// <summary>Ctrl+drag: the Snap's own file when it has one, else a temporary PNG.</summary>
         private async void OnDragStarting(UIElement sender, Microsoft.UI.Xaml.DragStartingEventArgs e)
         {
             var deferral = e.GetDeferral();
@@ -229,7 +232,9 @@ internal sealed partial class FloatWindow : Window
                 }
 
                 e.Data.RequestedOperation = DataPackageOperation.Copy;
-                e.Data.SetStorageItems([await StorageFile.GetFileFromPathAsync(path)]);
+                // A List, not [file]: the compiler's read-only list for that has no WinRT wrapper under Native AOT, so
+                // SetStorageItems threw (InvalidCastException) and the drag carried no file.
+                e.Data.SetStorageItems(new List<IStorageItem> { await StorageFile.GetFileFromPathAsync(path) });
             }
             finally
             {

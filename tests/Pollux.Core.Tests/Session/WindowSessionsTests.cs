@@ -1,3 +1,4 @@
+using Pollux.Core.Navigation;
 using Pollux.Core.Session;
 
 namespace Pollux.Core.Tests.Session;
@@ -58,5 +59,18 @@ public sealed class WindowSessionsTests
         // Path.GetDirectoryName gives "\folder" on Windows and "/folder" elsewhere.
         CollectionAssert.AreEqual(new[] { Path.GetDirectoryName("/folder/file.txt"), "/a", "/two" }, s.Panes[0].Tabs.Select(t => t.Location).ToArray());
         Assert.AreEqual(0, s.Panes[0].ActiveTab);
+    }
+
+    [TestMethod]
+    [DataRow(WinPath.RecycleBin)]
+    [DataRow(WinPath.ThisPc)]
+    [DataRow(WinPath.Network)]
+    [DataRow(WinPath.Libraries)]
+    [DataRow(@"\\server")]
+    public void NavigateToOpensRecycleBinAndVirtualLocationsAsTheyAre(string location)
+    {
+        // tab.moveToNewWindow hands the Tab's location over; its parent would be an empty Tab.
+        var s = WindowSessions.ForNewWindow(false, true, [], 0, false, location, Dir);
+        Assert.AreEqual(location, s.Panes[0].Tabs.Single().Location);
     }
 }

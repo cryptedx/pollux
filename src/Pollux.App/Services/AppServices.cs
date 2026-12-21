@@ -15,6 +15,7 @@ internal sealed class AppServices
     private DispatcherQueueTimer? _reloadDebounce;
     private DispatcherQueueTimer? _saveDebounce;
     private readonly Task<Core.Files.FolderViews> _folderViews;
+    private readonly SettingsDocument _settings;
 
     public AppServices(DispatcherQueue dispatcher)
     {
@@ -29,9 +30,7 @@ internal sealed class AppServices
         RecentFile = Path.Combine(Paths.DataDirectory, "recent.json");
         SessionFile = Path.Combine(Paths.DataDirectory, "session.json");
 
-        var settings = SettingsStore.Load(SettingsFile);
-        Settings = settings.Settings;
-        SettingsError = settings.Error;
+        _settings = SettingsDocument.Open(SettingsFile);
         Keys = LoadKeybindings();
         Bookmarks = File.Exists(BookmarksFile) ? JsonFile.Load(BookmarksFile, StateJson.Default.BookmarkList) : DefaultBookmarks();
         Recent = JsonFile.Load(RecentFile, StateJson.Default.RecentList);
@@ -44,28 +43,14 @@ internal sealed class AppServices
 
     /// <summary>
     /// First start after the update: Bookmarks that are or contain repositories become Trusted Folders once (ADR 0006),
-    /// never Downloads, Desktop, Temp or network locations. Skipped while settings.json has an error, so a broken file
-    /// is not overwritten with defaults.
+    /// never an Untrusted Place or a network location. Skipped while settings.json has an error: it would trust them
+    /// for this run only and seed again once the file reads.
     /// </summary>
     private void SeedTrustedFolders()
     {
         if (SettingsError is not null) return;
-        var profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        string[] neverTrust =
-        [
-            Path.Combine(profile, "Downloads"),
-            Path.Combine(profile, "Desktop"),
-            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-            Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
-            Path.GetTempPath(),
-            Environment.GetEnvironmentVariable("TEMP") ?? "",
-            Environment.GetEnvironmentVariable("TMP") ?? "",
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Temp"),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp"),
-        ];
-        if (!Core.Git.TrustedFolderSeeding.RunOnce(Settings, Bookmarks.Flat.Select(b => b.Path), neverTrust)) return;
-        try { SettingsStore.Save(SettingsFile, Settings); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        var bookmarks = Bookmarks.Flat.Select(b => b.Path).ToList();
+        _settings.Update(s => Core.Git.TrustedFolderSeeding.RunOnce(s, bookmarks, Core.Origins.Origin.System));
     }
 
     public PolluxPaths Paths { get; }
@@ -75,8 +60,12 @@ internal sealed class AppServices
     public string RecentFile { get; }
     public string SessionFile { get; }
 
-    public PolluxSettings Settings { get; private set; }
-    public string? SettingsError { get; private set; }
+    public PolluxSettings Settings => _settings.Current;
+
+    /// <summary>Why settings.json could not be read or saved; while it could not be read, changes hold for this run only.</summary>
+    public string? SettingsError => _settings.Error;
+
+    public string? KeybindingsError { get; private set; }
     public KeybindingMap Keys { get; private set; }
     public BookmarkList Bookmarks { get; }
     public RecentList Recent { get; }
@@ -139,16 +128,27 @@ internal sealed class AppServices
 
     public void ReloadConfig()
     {
-        var result = SettingsStore.Load(SettingsFile, Settings);
-        Settings = result.Settings;
-        SettingsError = result.Error;
+        _settings.Reload();
         Keys = LoadKeybindings();
         SettingsChanged?.Invoke();
     }
 
-    public void SaveSettings()
+    /// <summary>
+    /// Changes the settings and saves them (see <see cref="SettingsDocument.Update"/>): <paramref name="change"/> works on
+    /// the settings it is given. Every window follows, also when the change could not be saved.
+    /// </summary>
+    public void UpdateSettings(Action<PolluxSettings> change)
     {
-        SettingsStore.Save(SettingsFile, Settings);
+        _settings.Update(change);
+        Keys = LoadKeybindings();
+        SettingsChanged?.Invoke();
+    }
+
+    /// <summary>Settings: Reset all settings. A settings.json Pollux could not read is kept as settings.json.broken.</summary>
+    public void ResetSettings()
+    {
+        _settings.Reset();
+        Keys = LoadKeybindings();
         SettingsChanged?.Invoke();
     }
 
@@ -186,11 +186,13 @@ internal sealed class AppServices
 
         try
         {
-            return CommandRegistry.Keybindings(Settings.Copilot, ReadUserKeybindingsStrict());
+            var keys = CommandRegistry.Keybindings(Settings.Copilot, ReadUserKeybindingsStrict());
+            KeybindingsError = null;
+            return keys;
         }
         catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException)
         {
-            SettingsError = "keybindings.json: " + ex.Message;
+            KeybindingsError = "keybindings.json has an error: " + ex.Message;
             return CommandRegistry.Keybindings(Settings.Copilot, []);
         }
     }

@@ -391,7 +391,7 @@ internal static class SnapService
     {
         var data = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
         data.SetText(text);
-        return SetClipboardAsync(data);
+        return ClipboardWriter.SetAsync(data, "snap: clipboard busy");
     }
 
     /// <summary>The Snaps folder from settings (empty = Pictures\Snaps).</summary>
@@ -412,31 +412,7 @@ internal static class SnapService
         stream.Seek(0);
         var data = new DataPackage { RequestedOperation = DataPackageOperation.Copy };
         data.SetBitmap(RandomAccessStreamReference.CreateFromStream(stream));
-        return await SetClipboardAsync(data);
-    }
-
-    private static async Task<bool> SetClipboardAsync(DataPackage data)
-    {
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                WinClipboard.SetContent(data);
-                WinClipboard.Flush();
-                return true;
-            }
-            catch (Exception ex) when (ex is COMException or UnauthorizedAccessException)
-            {
-                // Another app has the clipboard open: try again shortly.
-                if (attempt >= 4)
-                {
-                    CrashLog.Trace("snap: clipboard busy: " + ex.Message);
-                    return false;
-                }
-
-                await Task.Delay(50);
-            }
-        }
+        return await ClipboardWriter.SetAsync(data, "snap: clipboard busy");
     }
 
     /// <summary>Writes a PNG to <paramref name="path"/>, creating its folder; false (and a log entry) when that fails.</summary>

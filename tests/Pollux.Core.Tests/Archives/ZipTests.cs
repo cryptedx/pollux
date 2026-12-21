@@ -1,6 +1,8 @@
 using System.IO.Compression;
 using Pollux.Core.Archives;
 using Pollux.Core.Operations;
+using Pollux.Core.Origins;
+using Pollux.Core.Tests.Origins;
 
 namespace Pollux.Core.Tests.Archives;
 
@@ -121,6 +123,35 @@ public sealed class ZipTests
         Assert.IsFalse(File.Exists(Path.Combine(_root, "escaped3.txt")));
     }
 
+    // Audit lead zip:extractcore-ads-entry-names: the browse path rejects ':' (ZipFolder.IsSafeEntryName), full extraction must too,
+    // or an entry like "a.txt:Zone.Identifier" writes an NTFS alternate data stream next to a file (or into one that already exists).
+    [TestMethod]
+    [DataRow("victim.txt:payload")]
+    [DataRow("victim.txt:Zone.Identifier")]
+    [DataRow("docs/victim.docx:evil:$DATA")]
+    public void ExtractSkipsEntryNamesWithAColon(string entryName)
+    {
+        var zipPath = Path.Combine(_root, "ads.zip");
+        using (var fs = File.Create(zipPath))
+        using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+        {
+            foreach (var name in new[] { entryName, "ok.txt" })
+            {
+                using var w = new StreamWriter(zip.CreateEntry(name).Open());
+                w.Write("data");
+            }
+        }
+
+        var target = Path.Combine(_root, "t");
+        var result = ZipArchiver.Extract(zipPath, target);
+
+        Assert.AreEqual(1, result.Extracted, "only ok.txt is extracted");
+        Assert.AreEqual(1, result.SkippedUnsafe, "the entry with a colon is skipped as unsafe");
+        Assert.IsTrue(File.Exists(Path.Combine(target, "ok.txt")));
+        Assert.IsFalse(Directory.EnumerateFileSystemEntries(target, "*", SearchOption.AllDirectories).Any(e => Path.GetFileName(e).Contains(':')),
+            "no file whose name carries a stream suffix is created");
+    }
+
     [TestMethod]
     public void ExtractNeverOverwritesExistingFiles()
     {
@@ -182,6 +213,28 @@ public sealed class ZipTests
         if (!TryLinkDirectory(Path.Combine(proj, "link"), Path.Combine(_root, "outside")))
         {
             Assert.Inconclusive("Directory links cannot be created here.");
+        }
+
+        var dest = Path.Combine(_root, "out");
+        Directory.CreateDirectory(dest);
+        var zip = ZipArchiver.Compress([proj], dest);
+
+        using var archive = ZipFile.OpenRead(zip);
+        CollectionAssert.AreEquivalent(new[] { "proj/", "proj/one.txt" }, archive.Entries.Select(e => e.FullName).ToArray());
+    }
+
+    [TestMethod]
+    public void CompressDoesNotPackTheTargetOfAFileLink()
+    {
+        var secret = Make(@"home\.ssh\id_rsa", "secret key");
+        var proj = Path.GetDirectoryName(Make(@"proj\one.txt", "1"))!;
+        try
+        {
+            File.CreateSymbolicLink(Path.Combine(proj, "notes.txt"), secret);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Inconclusive("File links cannot be created here.");
         }
 
         var dest = Path.Combine(_root, "out");
@@ -265,17 +318,97 @@ public sealed class ZipTests
     [TestMethod]
     public void ExtractCarriesTheArchiveZoneMarkToEveryFile()
     {
-        if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Zone streams exist only on Windows (NTFS).");
         Make(@"p\a.txt", "A");
         Make(@"p\sub\b.txt", "B");
         var zip = ZipArchiver.Compress([Path.Combine(_root, "p")], _root);
-        if (!ZoneMark.Write(zip, InternetZone)) Assert.Inconclusive("The temp folder does not support alternate data streams.");
+        var machine = new FakeMachine();
+        machine.Zones[zip] = ZoneMark.Of(InternetZone);
+        var target = Path.Combine(_root, "out");
+
+        var result = ZipArchiver.Extract(zip, target, machine.Origin);
+
+        Assert.AreEqual(0, result.ZoneMarkFailed);
+        Assert.AreEqual(ZoneMark.Of(InternetZone), machine.Zones[Path.Combine(target, "p", "a.txt")]);
+        Assert.AreEqual(ZoneMark.Of(InternetZone), machine.Zones[Path.Combine(target, "p", "sub", "b.txt")]);
+    }
+
+    // S-25 for extraction: an archive whose mark an indexer or the browser holds open is still a download.
+    [TestMethod]
+    public void AnArchiveWhoseMarkCannotBeReadNowExtractsFilesFromTheInternet()
+    {
+        var zip = ZipArchiver.Compress([Make("a.txt", "A")], _root);
+        var machine = new FakeMachine();
+        machine.Zones[zip] = ZoneMark.Locked;
+        var target = Path.Combine(_root, "out");
+
+        ZipArchiver.Extract(zip, target, machine.Origin);
+
+        Assert.AreEqual(OriginKind.Internet, machine.Origin.Of(Path.Combine(target, "a.txt")).Kind);
+    }
+
+    [TestMethod]
+    public void ExtractCarriesTheArchiveZoneMarkOnWindows()
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Zone streams exist only on Windows (NTFS).");
+        var windows = new WindowsMachine();
+        Make(@"p\a.txt", "A");
+        var zip = ZipArchiver.Compress([Path.Combine(_root, "p")], _root);
+        if (!windows.WriteZone(zip, InternetZone)) Assert.Inconclusive("The temp folder does not support alternate data streams.");
 
         var target = Path.Combine(_root, "out");
         ZipArchiver.Extract(zip, target);
 
-        Assert.AreEqual(InternetZone, ZoneMark.Read(Path.Combine(target, "p", "a.txt")));
-        Assert.AreEqual(InternetZone, ZoneMark.Read(Path.Combine(target, "p", "sub", "b.txt")));
+        Assert.AreEqual(InternetZone, windows.ReadZone(Path.Combine(target, "p", "a.txt")).Text);
+    }
+
+    [TestMethod]
+    public void AnArchiveWhoseMarkIsHeldOpenStillExtractsFilesFromTheInternetOnWindows()
+    {
+        if (!OperatingSystem.IsWindows()) Assert.Inconclusive("Zone streams exist only on Windows (NTFS).");
+        var windows = new WindowsMachine();
+        var zip = ZipArchiver.Compress([Make("a.txt", "A")], _root);
+        if (!windows.WriteZone(zip, InternetZone)) Assert.Inconclusive("The temp folder does not support alternate data streams.");
+        var target = Path.Combine(_root, "out");
+
+        // Like an indexer or the browser that still holds the mark of a finished download.
+        using (new FileStream(zip + ":Zone.Identifier", FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.AreEqual(0, ZipArchiver.Extract(zip, target).ZoneMarkFailed);
+        }
+
+        Assert.AreEqual(OriginKind.Internet, Origin.System.Of(Path.Combine(target, "a.txt")).Kind);
+    }
+
+    // S-30: a zone mark that can't be written is counted, so the user learns the files lost it.
+    [TestMethod]
+    public void FailedZoneMarkWriteIsCountedAndTheFilesAreKept()
+    {
+        Make(@"p\a.txt", "A");
+        Make(@"p\sub\b.txt", "B");
+        var zip = ZipArchiver.Compress([Path.Combine(_root, "p")], _root);
+        var target = Path.Combine(_root, "out");
+        var machine = new FakeMachine();
+        machine.Zones[zip] = ZoneMark.Of(InternetZone);
+        machine.WithoutStreams.Add(target);
+
+        var result = ZipArchiver.Extract(zip, target, machine.Origin);
+
+        Assert.AreEqual(2, result.Extracted);
+        Assert.AreEqual(2, result.ZoneMarkFailed);
+        Assert.AreEqual("A", File.ReadAllText(Path.Combine(target, "p", "a.txt")));
+    }
+
+    [TestMethod]
+    public void UnmarkedArchiveReportsNoZoneMarkFailure()
+    {
+        var zip = ZipArchiver.Compress([Make("a.txt", "A")], _root);
+        var target = Path.Combine(_root, "out");
+        var machine = new FakeMachine();
+        machine.WithoutStreams.Add(target);
+
+        var result = ZipArchiver.Extract(zip, target, machine.Origin);
+
+        Assert.AreEqual(0, result.ZoneMarkFailed);
     }
 
     [TestMethod]
@@ -285,7 +418,7 @@ public sealed class ZipTests
         var target = Path.Combine(_root, "out");
         ZipArchiver.Extract(zip, target);
 
-        Assert.IsNull(ZoneMark.Read(Path.Combine(target, "a.txt")));
+        Assert.AreEqual(ZoneMark.None, new WindowsMachine().ReadZone(Path.Combine(target, "a.txt")));
     }
 
     // S-19: a zip bomb (tiny archive, huge ratio) asks first; refusing writes nothing.

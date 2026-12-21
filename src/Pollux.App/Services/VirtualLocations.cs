@@ -24,7 +24,7 @@ internal static class VirtualLocations
     /// </summary>
     public static async Task<(string? Navigate, string? Error)> OpenAsync(nint owner, FileEntry entry, Func<ExtractLimitBreach, bool>? confirm, bool browseZips = true)
     {
-        switch (ItemOpen.For(entry, browseZips))
+        switch (ItemVerbs.Open(entry, browseZips))
         {
             case OpenAction.Navigate n:
                 return (n.Location, null);
@@ -51,19 +51,25 @@ internal static class VirtualLocations
     }
 
     /// <summary>
-    /// Copies items of a read-only location into <paramref name="targetFolder"/>: extracting from a zip (one archive at a
-    /// time, as Pollux lists them), the shell's own copy with its progress dialog for anything else. Null, or a message.
+    /// Copies items of a read-only location into <paramref name="targetFolder"/> as <paramref name="plan"/>
+    /// (<see cref="ItemVerbs.Copy"/>) says: extracting from a zip (one archive at a time, as Pollux lists them), the
+    /// shell's own copy with its progress dialog for anything else. Null, or a message.
     /// </summary>
-    public static async Task<string?> CopyOutAsync(nint owner, IReadOnlyList<string> locations, string targetFolder, Func<ExtractLimitBreach, bool>? confirm, CancellationToken ct = default)
+    public static async Task<string?> CopyOutAsync(nint owner, CopyPlan plan, IReadOnlyList<string> locations, string targetFolder, Func<ExtractLimitBreach, bool>? confirm, CancellationToken ct = default)
     {
         if (locations.Count == 0) return null;
-        if (Locations.Classify(locations[0]) == LocationKind.Zip)
+        if (plan is CopyPlan.Refuse refused) return refused.Text;
+        if (plan is CopyPlan.Extract)
         {
             try
             {
                 var result = await Task.Run(() => ZipFolder.CopyOut(locations, targetFolder, confirm: confirm, ct: ct), ct);
                 var skipped = result.SkippedExisting + result.SkippedUnsafe;
-                return skipped > 0 ? $"{skipped} item(s) skipped (already there or unsafe names)" : null;
+                var notes = new List<string>(2);
+                if (skipped > 0) notes.Add($"{skipped} item(s) skipped (already there or unsafe names)");
+                // S-30: files that lost the archive's Mark-of-the-Web open without the download warning.
+                if (result.ZoneMarkFailed > 0) notes.Add(Core.Origins.Origin.MarkLost(result.ZoneMarkFailed));
+                return notes.Count > 0 ? string.Join("; ", notes) : null;
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException or ExtractLimitExceededException)
             {
@@ -78,7 +84,7 @@ internal static class VirtualLocations
     /// Copies items of a zip or shell folder into a new folder under <see cref="TempFolder"/> for the clipboard or a drag to
     /// another app, and returns the copies' paths; empty when nothing was copied.
     /// </summary>
-    public static async Task<IReadOnlyList<string>> MaterializeAsync(nint owner, IReadOnlyList<string> locations, Func<ExtractLimitBreach, bool>? confirm)
+    public static async Task<IReadOnlyList<string>> MaterializeAsync(nint owner, CopyPlan plan, IReadOnlyList<string> locations, Func<ExtractLimitBreach, bool>? confirm)
     {
         var folder = Path.Combine(TempFolder, "out-" + Guid.NewGuid().ToString("N")[..8]);
         try
@@ -90,7 +96,7 @@ internal static class VirtualLocations
             return [];
         }
 
-        if (await CopyOutAsync(owner, locations, folder, confirm) is { } error) CrashLog.Trace("copy out to temp: " + error);
+        if (await CopyOutAsync(owner, plan, locations, folder, confirm) is { } error) CrashLog.Trace("copy out to temp: " + error);
         return await Task.Run(() => Directory.Exists(folder) ? Directory.GetFileSystemEntries(folder) : []);
     }
 

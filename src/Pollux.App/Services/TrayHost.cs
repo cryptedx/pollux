@@ -12,6 +12,7 @@ namespace Pollux.App.Services;
 internal sealed unsafe class TrayHost : IDisposable
 {
     private const uint TrayCallback = Native.WM_APP + 1;
+    private const nuint SingleClickTimer = 1;
     private const int MenuNewWindow = 1, MenuDownloads = 2, MenuNotes = 3, MenuSettings = 4, MenuUpdates = 5, MenuClipboardPause = 6, MenuQuit = 9;
     private const int MenuSnapArea = 20, MenuSnapWindow = 21, MenuSnapScreen = 22, MenuSnapDelay = 23, MenuSnapHistory = 24, MenuSnapRelease = 25;
 
@@ -23,6 +24,7 @@ internal sealed unsafe class TrayHost : IDisposable
     private int _nextHotkeyId = 1;
     private static readonly uint TaskbarCreated = Native.RegisterWindowMessageW("TaskbarCreated");
     private string? _tooltip;
+    private bool _swallowNextUp;
 
     public TrayHost(DispatcherQueue dispatcher, string iconPath)
     {
@@ -150,9 +152,17 @@ internal sealed unsafe class TrayHost : IDisposable
             if (msg == TrayCallback)
             {
                 var evt = (uint)(lParam & 0xFFFF);
-                if (evt == Native.WM_LBUTTONUP) self.Post(self.DownloadsRequested);
-                else if (evt == Native.WM_LBUTTONDBLCLK) self.Post(self.OpenWindowRequested);
+                if (evt == Native.WM_LBUTTONUP) self.OnLeftButtonUp();
+                else if (evt == Native.WM_LBUTTONDBLCLK) self.OnDoubleClick();
                 else if (evt == Native.WM_CONTEXTMENU) self.ShowMenu();
+                return 0;
+            }
+
+            if (msg == Native.WM_TIMER && (nuint)wParam == SingleClickTimer)
+            {
+                // No second click within the double-click time: it was a single click.
+                Native.KillTimer(hwnd, SingleClickTimer);
+                self.Post(self.DownloadsRequested);
                 return 0;
             }
 
@@ -171,6 +181,26 @@ internal sealed unsafe class TrayHost : IDisposable
         }
 
         return Native.DefWindowProcW(hwnd, msg, wParam, lParam);
+    }
+
+    // A double click arrives as up, dblclk, up: the single click waits out the double-click time so a
+    // double click never flashes the Downloads window.
+    private void OnLeftButtonUp()
+    {
+        if (_swallowNextUp)
+        {
+            _swallowNextUp = false;
+            return;
+        }
+
+        Native.SetTimer(_hwnd, SingleClickTimer, Native.GetDoubleClickTime(), 0);
+    }
+
+    private void OnDoubleClick()
+    {
+        Native.KillTimer(_hwnd, SingleClickTimer);
+        _swallowNextUp = true;
+        Post(OpenWindowRequested);
     }
 
     private void Post(Action? action)

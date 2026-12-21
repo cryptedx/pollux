@@ -20,6 +20,9 @@ public enum WebViewKind
 
     /// <summary>Snap Board (snap.html): marks up a Snap on a canvas.</summary>
     SnapBoard,
+
+    /// <summary>Space Map (space.html): draws what takes the space below a folder.</summary>
+    SpaceMap,
 }
 
 /// <summary>
@@ -68,6 +71,7 @@ public static class WebViewPolicy
             WebViewKind.CodePreview => "preview.html",
             WebViewKind.CopilotPanel => "copilot.html",
             WebViewKind.SnapBoard => "snap.html",
+            WebViewKind.SpaceMap => "space.html",
             _ => null,
         };
         return page is not null

@@ -361,4 +361,117 @@ public sealed class GuardRulesTests
         var verdict = Shell("git push --force; format D:");
         AssertDecision(GuardDecision.Deny, verdict, "deny dominates");
     }
+
+    // Audit lead copilot-guard:glued-redirect-bypasses-write-and-secret-checks: a redirect glued to the word before it
+    // (no space) is one token for the parser, so the write target is never looked at.
+    [TestMethod]
+    [DataRow(@"echo hi>C:\temp\x.txt")]
+    [DataRow(@"echo hi>>..\x.txt")]
+    [DataRow(@"Get-Date>C:\temp\d.txt")]
+    [DataRow(@"echo hi> C:\temp\x.txt")]
+    [DataRow(@"echo hi 2>&1>C:\temp\x.txt")]
+    [DataRow(@"echo hi>&2>C:\temp\x.txt")]
+    [DataRow(@"echo hi>nul>C:\temp\x.txt")]
+    [DataRow(@"echo hi>$null>C:\temp\x.txt")]
+    [DataRow(@"echo hi>a.txt>C:\temp\x.txt")]
+    [DataRow(@"echo hi>a.txt 3>C:\temp\x.txt")]
+    [DataRow(@"echo ""hi"">a.txt>>C:\temp\x.txt")]
+    [DataRow(@"echo hi>|C:\temp\x.txt")]
+    [DataRow(@"echo hi>&C:\temp\x.txt")]
+    [DataRow(@"echo hi >& C:\temp\x.txt")]
+    [DataRow(@">C:\temp\x.txt echo hi")]
+    [DataRow(@"> C:\temp\x.txt echo hi")]
+    [DataRow(@">C:\temp\x.txt")]
+    [DataRow(@"env>C:\temp\x.txt")]
+    [DataRow(@"exec >C:\temp\x.txt")]
+    [DataRow(@"A=1>C:\temp\x.txt")]
+    [DataRow(@"> a.txt > C:\temp\x.txt echo hi")]
+    [DataRow(@">& C:\temp\x.txt echo hi")]
+    [DataRow(@"echo hi 3> C:\temp\x.txt")]
+    [DataRow(@"echo hi &> C:\temp\x.txt")]
+    [DataRow(@"echo hi &>>C:\temp\x.txt")]
+    [DataRow(@"echo "">"" > C:\temp\x.txt")]
+    [DataRow(@"echo ""a>b>"">C:\temp\x.txt")]
+    [DataRow(@"echo hi ^>|git push")]
+    [DataRow(@"git>nul push")]
+    [DataRow(@"rm ^> -rf x")]
+    [DataRow(@"echo don't 2>nul >C:\temp\x.txt")]
+    [DataRow(@"echo don't >C:\temp\x.txt can't")]
+    [DataRow(@"cmd /c ""echo don't >C:\temp\x.txt""")]
+    [DataRow(@"echo don't & format D:")]
+    [DataRow(@"echo hi >=C:\temp\x.txt")]
+    [DataRow(@"rm \> -rf x")]
+    [DataRow(@"echo hi>$p")]
+    [DataRow(@"echo hi > ""$p\a.txt""")]
+    [DataRow(@"echo hi >$env:FOO\a.txt")]
+    [DataRow(@"echo hi>%FOO%\a.txt")]
+    [DataRow(@"git 2>nul push")]
+    [DataRow(@"git &>nul push")]
+    [DataRow(@"(Get-Date)>C:\temp\x.txt")]
+    [DataRow(@"(Get-Date) > C:\temp\x.txt")]
+    public void GluedRedirectOutsideWorkingFolderAsks(string command) =>
+        AssertDecision(GuardDecision.Ask, Shell(command), command);
+
+    [TestMethod]
+    [DataRow(@"echo x>C:\Users\marko\AppData\Roaming\Pollux\settings.json")]
+    [DataRow(@"echo x>%APPDATA%\Pollux\settings.json")]
+    public void GluedRedirectIntoAProtectedLocationIsNotAllowed(string command) =>
+        Assert.AreNotEqual(GuardDecision.Allow, Shell(command).Decision, command);
+
+    [TestMethod]
+    [DataRow("echo hi>out.txt")]
+    [DataRow("git commit -m \"don't > stop\"")]
+    [DataRow("echo hi>out.txt 2>&1")]
+    [DataRow("echo hi>out.txt 2>nul")]
+    [DataRow("echo hi 2>&1>out.txt")]
+    [DataRow("echo hi 2>&1 | findstr h")]
+    [DataRow("git log --grep=\"a -> b\"")]
+    public void GluedRedirectInsideWorkingFolderStaysAllowed(string command) =>
+        AssertDecision(GuardDecision.Allow, Shell(command), command);
+
+    // A redirect next to the command word must not hide which command runs.
+    [TestMethod]
+    [DataRow("format>nul D:")]
+    [DataRow(">nul format D:")]
+    [DataRow("> nul format D:")]
+    [DataRow("2>&1 format D:")]
+    [DataRow(@"A=1 >nul format D:")]
+    [DataRow(@"env >nul format D:")]
+    [DataRow(@"> nul > nul format D:")]
+    [DataRow(@"2> nul 1> nul format D:")]
+    [DataRow(@">& nul format D:")]
+    [DataRow(@"echo hi&>nul format D:")]
+    [DataRow(@"echo hi ^>|format D:")]
+    [DataRow(@"echo hi ^>&format D:")]
+    [DataRow(@"cat 3<~/.ssh/config")]
+    public void RedirectDoesNotHideABlockedCommandOrASecret(string command) =>
+        AssertDecision(GuardDecision.Deny, Shell(command), command);
+
+    [TestMethod]
+    [DataRow("echo hi >$env:GH_TOKEN")]
+    [DataRow("echo hi>%GH_TOKEN%.txt")]
+    [DataRow("cat <$env:GH_TOKEN")]
+    public void AnEnvironmentVariableInARedirectAsks(string command)
+    {
+        var context = new GuardContext(WorkingFolder, false, name => name == "GH_TOKEN" ? "abc" : null);
+        AssertDecision(GuardDecision.Ask, new GuardRules().Evaluate(ToolRequest.Shell(command), context), command);
+    }
+
+    // The redirect, escaped or not, is not the folder that is searched: that is still the Working Folder.
+    [TestMethod]
+    [DataRow("rg password>out.txt")]
+    [DataRow("rg password 2>nul")]
+    [DataRow(@"rg a-\>b")]
+    [DataRow(@"grep -rn foo\>")]
+    [DataRow("rg foo^>")]
+    public void ARedirectDoesNotReplaceTheSearchedFolder(string command) =>
+        AssertDecision(GuardDecision.Ask, Shell(command, new GuardRules(folders: new SecretInWorkingFolder())), command);
+
+    private sealed class SecretInWorkingFolder : IFolderFiles
+    {
+        public IEnumerable<FolderEntry> Below(string folder) =>
+            folder.TrimEnd('\\').Equals(WorkingFolder, StringComparison.OrdinalIgnoreCase) ? [new FolderEntry(".env", false, false)] : [];
+
+        public string? Canonical(string path) => path;
+    }
 }

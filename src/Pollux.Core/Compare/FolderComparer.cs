@@ -1,4 +1,3 @@
-using System.IO.Enumeration;
 using Pollux.Core.Files;
 
 namespace Pollux.Core.Compare;
@@ -55,31 +54,27 @@ public static class FolderComparer
         return map;
     }
 
-    /// <summary>Every entry below <paramref name="folder"/> (only the direct ones unless recursive), skipping in-flight Transfer files.</summary>
+    /// <summary>
+    /// Every entry below <paramref name="folder"/> (only the direct ones unless recursive), skipping in-flight Transfer
+    /// files. Links (junctions, symlinks) are compared as entries but not entered: they can loop back.
+    /// </summary>
     public static List<CompareItem> Scan(string folder, CompareOptions options, CancellationToken cancellationToken = default)
     {
-        var root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var enumeration = new EnumerationOptions
+        if (options.Recursive)
         {
-            AttributesToSkip = 0,
-            IgnoreInaccessible = true,
-            RecurseSubdirectories = options.Recursive,
-            ReturnSpecialDirectories = false,
-        };
+            return [.. Links.Walk(folder, e => !IsListed(e, options), cancellationToken: cancellationToken).Select(e => new CompareItem(e.RelativePath, e.Entry))];
+        }
+
         try
         {
-            var items = new FileSystemEnumerable<CompareItem>(folder, (ref FileSystemEntry e) =>
+            var items = new List<CompareItem>();
+            foreach (var e in DirectoryReader.Enumerate(folder))
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var relative = e.ToFullPath()[root.Length..].TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                return new CompareItem(relative, DirectoryReader.Transform(ref e));
-            }, enumeration)
-            {
-                ShouldIncludePredicate = (ref FileSystemEntry e) => IsListed(ref e, options),
-                // Junctions and symlinks can loop back; they are compared as entries but not entered.
-                ShouldRecursePredicate = (ref FileSystemEntry e) => IsListed(ref e, options) && !e.Attributes.HasFlag(FileAttributes.ReparsePoint),
-            };
-            return [.. items];
+                if (IsListed(e, options)) items.Add(new CompareItem(e.Name, e));
+            }
+
+            return items;
         }
         catch (Exception ex) when (ex is DirectoryNotFoundException or UnauthorizedAccessException or IOException)
         {
@@ -87,9 +82,9 @@ public static class FolderComparer
         }
     }
 
-    private static bool IsListed(ref FileSystemEntry e, CompareOptions options) =>
-        (options.IncludeHidden || !e.Attributes.HasFlag(FileAttributes.Hidden))
-        && !e.FileName.EndsWith(FolderProjection.PartSuffix, StringComparison.OrdinalIgnoreCase);
+    private static bool IsListed(FileEntry e, CompareOptions options) =>
+        (options.IncludeHidden || !e.IsHidden)
+        && !e.Name.EndsWith(FolderProjection.PartSuffix, StringComparison.OrdinalIgnoreCase);
 
     private static CompareStatus StatusOf(FileEntry? left, FileEntry? right, CompareOptions options, Func<FileEntry, FileEntry, bool>? sameContent)
     {

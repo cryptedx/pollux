@@ -2,6 +2,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Pollux.App.Services;
 using Pollux.Core.Compare;
+using Pollux.Core.Navigation;
 
 namespace Pollux.App.Views;
 
@@ -73,10 +74,13 @@ internal sealed partial class MainWindow
 
     private void ToggleCompareSetting(bool recursive)
     {
+        // Raises SettingsChanged, which compares again if Compare is on.
+        Services.UpdateSettings(settings =>
+        {
+            if (recursive) settings.Compare.Recursive = !settings.Compare.Recursive;
+            else settings.Compare.Content = !settings.Compare.Content;
+        });
         var s = Services.Settings.Compare;
-        if (recursive) s.Recursive = !s.Recursive;
-        else s.Content = !s.Content;
-        Services.SaveSettings(); // raises SettingsChanged, which compares again if Compare is on
         ShowToast(recursive
             ? (s.Recursive ? "Compare includes subfolders" : "Compare looks at the folders only")
             : (s.Content ? "Compare reads same-size files" : "Compare uses size and date only"));
@@ -211,6 +215,7 @@ internal sealed partial class MainWindow
         Active.FocusList();
         if (result != ContentDialogResult.Primary) return;
 
-        foreach (var request in plan.ToRequests()) _app.Transfers.Enqueue(request, AskConflictAsync);
+        // One undo for the whole sync, however many target folders it copies into.
+        _ = Files.TransferAll(plan.ToRequests(), $"Sync to {WinPath.Name(plan.TargetFolder)}", AskConflictAsync);
     }
 }

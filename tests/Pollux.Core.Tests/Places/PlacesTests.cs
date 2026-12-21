@@ -83,10 +83,57 @@ public sealed class PlacesTests
 
             File.WriteAllText(file, "{ broken");
             Assert.AreEqual(0, JsonFile.Load(file, StateJson.Default.BookmarkList).Groups.Count);
+            Assert.AreEqual("{ broken", File.ReadAllText(file + ".broken"), "the broken file is kept for repair");
 
             var session = Path.Combine(dir.FullName, "session.json");
             JsonFile.Save(session, new SessionState { Windows = [new WindowSession { DualPane = false }] }, StateJson.Default.SessionState);
             Assert.IsFalse(JsonFile.Load(session, StateJson.Default.SessionState).Windows[0].DualPane);
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [TestMethod]
+    public void SaveAfterBrokenLoadKeepsTheBrokenFile()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var file = Path.Combine(dir.FullName, "bookmarks.json");
+            File.WriteAllText(file, "{ broken");
+
+            var list = JsonFile.Load(file, StateJson.Default.BookmarkList);
+            Assert.IsFalse(File.Exists(file));
+            Assert.IsTrue(JsonFile.Save(file, list, StateJson.Default.BookmarkList));
+
+            Assert.AreEqual("{ broken", File.ReadAllText(file + ".broken"));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [TestMethod]
+    public void UnreadableFileBlocksSaveUntilLoadSucceeds()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var file = Path.Combine(dir.FullName, "bookmarks.json");
+            var list = new BookmarkList();
+            list.Add(@"C:\a", "a", "G");
+            JsonFile.Save(file, list, StateJson.Default.BookmarkList);
+            var before = File.ReadAllText(file);
+
+            using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var empty = JsonFile.Load(file, StateJson.Default.BookmarkList);
+                Assert.AreEqual(0, empty.Groups.Count);
+                Assert.IsTrue(JsonFile.LoadFailed(file));
+                Assert.IsFalse(JsonFile.Save(file, empty, StateJson.Default.BookmarkList));
+            }
+
+            Assert.AreEqual(before, File.ReadAllText(file));
+            Assert.AreEqual("a", JsonFile.Load(file, StateJson.Default.BookmarkList).Flat.Single().Name);
+            Assert.IsFalse(JsonFile.LoadFailed(file));
+            Assert.IsTrue(JsonFile.Save(file, list, StateJson.Default.BookmarkList));
         }
         finally { dir.Delete(true); }
     }

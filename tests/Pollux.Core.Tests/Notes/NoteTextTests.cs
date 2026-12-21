@@ -49,6 +49,19 @@ public sealed class NoteTextTests
     }
 
     [TestMethod]
+    public void FileNameNeverIsAWindowsDeviceName()
+    {
+        var created = new DateTime(2026, 10, 8, 14, 32, 0);
+
+        foreach (var title in new[] { "CON", "nul.", "# aux", "lpt9." })
+        {
+            Assert.AreEqual("2026-10-08_1432.md", NoteText.FileName(title, created), title);
+        }
+
+        Assert.AreEqual("console.md", NoteText.FileName("console", created));
+    }
+
+    [TestMethod]
     public void SetTagsWritesFrontMatter()
     {
         Assert.AreEqual("---\ntags: [a, b]\n---\nbody", NoteText.SetTags("body", ["a", "b"]));

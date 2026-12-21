@@ -234,4 +234,31 @@ public static class WinPath
 
         return parts.Aggregate(root, Combine);
     }
+
+    private static readonly System.Buffers.SearchValues<char> InvalidNameChars = System.Buffers.SearchValues.Create("<>:\"/\\|?*");
+
+    private static readonly HashSet<string> ReservedNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
+    /// <summary>True for a Windows device name ("CON", "con.txt", "CON .txt"): the part before the first dot, trailing spaces ignored.</summary>
+    public static bool IsReservedName(string name)
+    {
+        var dot = name.IndexOf('.');
+        return ReservedNames.Contains((dot < 0 ? name : name[..dot]).TrimEnd());
+    }
+
+    /// <summary>Null if <paramref name="name"/> is usable as one file or folder name on Windows, otherwise the reason.</summary>
+    public static string? ValidateFileName(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return "Name is empty";
+        if (name.AsSpan().ContainsAny(InvalidNameChars) || name.Any(char.IsControl)) return "Name contains invalid characters";
+        if (name.EndsWith('.') || name.EndsWith(' ')) return "Name must not end with a dot or space";
+        if (name.Length > 255) return "Name is too long";
+        if (IsReservedName(name)) return "Name is reserved by Windows";
+        return null;
+    }
 }

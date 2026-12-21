@@ -1,13 +1,15 @@
 using System.IO.Compression;
-using System.IO.Enumeration;
+using Pollux.Core.Files;
 using Pollux.Core.Operations;
+using Pollux.Core.Origins;
 
 namespace Pollux.Core.Archives;
 
 public sealed record ZipProgress(int DoneFiles, int TotalFiles, string CurrentFile);
 
 /// <summary>Result of an extraction: where it went, how much, and what was left out (unsafe names, files that already existed).</summary>
-public sealed record ExtractResult(string Folder, int Extracted, int SkippedUnsafe, int SkippedExisting);
+/// <param name="ZoneMarkFailed">Extracted files that should carry the archive's Mark-of-the-Web but could not get it.</param>
+public sealed record ExtractResult(string Folder, int Extracted, int SkippedUnsafe, int SkippedExisting, int ZoneMarkFailed = 0);
 
 /// <summary>Creates and extracts .zip archives with System.IO.Compression. Synchronous and cancellable; callers run it on a worker thread.</summary>
 public static class ZipArchiver
@@ -30,7 +32,7 @@ public static class ZipArchiver
     public static string Compress(IReadOnlyList<string> sources, string targetDirectory, IProgress<ZipProgress>? progress = null, CancellationToken ct = default)
     {
         if (sources.Count == 0) throw new ArgumentException("Nothing to compress.", nameof(sources));
-        var target = Path.Combine(targetDirectory, TransferRunner.UniqueName(targetDirectory, ArchiveNameFor(sources)));
+        var target = Path.Combine(targetDirectory, KeepBoth.Name(ArchiveNameFor(sources), isDirectory: false, KeepBoth.TakenIn(targetDirectory)));
         var partial = target + ".part";
 
         var items = new List<(string Path, string Name, bool IsDirectory)>();
@@ -41,10 +43,12 @@ public static class ZipArchiver
             if (Directory.Exists(root))
             {
                 items.Add((root, baseName + "/", true));
-                foreach (var (f, isDir) in Walk(root, ct))
+                // Links below it (to folders or files) are neither entered nor stored: they can loop, point to another
+                // drive, and a file link would pack its target's content (like everywhere else in Pollux).
+                foreach (var (entry, rel, _) in Links.Walk(root, cancellationToken: ct).Where(e => !e.IsLink))
                 {
-                    var rel = Path.GetRelativePath(root, f).Replace('\\', '/');
-                    items.Add((f, baseName + "/" + rel + (isDir ? "/" : ""), isDir));
+                    var isDir = entry.IsDirectory;
+                    items.Add((entry.FullPath, baseName + "/" + rel.Replace('\\', '/') + (isDir ? "/" : ""), isDir));
                 }
             }
             else
@@ -91,39 +95,12 @@ public static class ZipArchiver
         }
     }
 
-    /// <summary>
-    /// Everything below <paramref name="root"/> that goes into an archive. Junctions and directory symlinks are neither
-    /// entered nor stored (they can loop or point to another drive, like everywhere else in Pollux); what cannot be read is left out.
-    /// </summary>
-    internal static List<(string Path, bool IsDirectory)> Walk(string root, CancellationToken ct = default)
-    {
-        var options = new EnumerationOptions
-        {
-            RecurseSubdirectories = true,
-            IgnoreInaccessible = true,
-            AttributesToSkip = 0,
-            ReturnSpecialDirectories = false,
-        };
-        var entries = new FileSystemEnumerable<(string Path, bool IsDirectory)>(root, (ref FileSystemEntry e) =>
-        {
-            ct.ThrowIfCancellationRequested();
-            return (e.ToFullPath(), e.IsDirectory);
-        }, options)
-        {
-            ShouldIncludePredicate = static (ref FileSystemEntry e) => !IsDirectoryLink(ref e),
-            ShouldRecursePredicate = static (ref FileSystemEntry e) => !IsDirectoryLink(ref e),
-        };
-        return [.. entries];
-    }
-
-    private static bool IsDirectoryLink(ref FileSystemEntry e) => e.IsDirectory && e.Attributes.HasFlag(FileAttributes.ReparsePoint);
-
     /// <summary>The folder an archive is extracted into: a new sibling folder named after it, or the archive's own folder for "here".</summary>
     public static string ExtractTargetFor(string zipPath, bool here)
     {
         var folder = Path.GetDirectoryName(zipPath) ?? "";
         if (here) return folder;
-        return Path.Combine(folder, TransferRunner.UniqueName(folder, Path.GetFileNameWithoutExtension(zipPath), isDirectory: true));
+        return Path.Combine(folder, KeepBoth.Name(Path.GetFileNameWithoutExtension(zipPath), isDirectory: true, KeepBoth.TakenIn(folder)));
     }
 
     /// <summary>
@@ -135,7 +112,11 @@ public static class ZipArchiver
     /// </summary>
     public static ExtractResult Extract(string zipPath, string targetDirectory, IProgress<ZipProgress>? progress = null,
         Func<ExtractLimitBreach, bool>? confirm = null, ExtractLimits? limits = null, CancellationToken ct = default) =>
-        ExtractCore(zipPath, targetDirectory, static name => name, progress, confirm, limits, ct);
+        ExtractCore(zipPath, targetDirectory, static name => name, progress, confirm, limits, Origin.System, ct);
+
+    /// <summary><see cref="Extract"/> with the <see cref="Origin"/> that carries the Mark-of-the-Web as a seam for tests.</summary>
+    internal static ExtractResult Extract(string zipPath, string targetDirectory, Origin origin) =>
+        ExtractCore(zipPath, targetDirectory, static name => name, null, null, null, origin, default);
 
     /// <summary>
     /// Copies selected entries (files or whole folders, by their path inside the archive) out of the archive.
@@ -157,7 +138,7 @@ public static class ZipArchiver
             }
 
             return null;
-        }, progress, confirm, limits, ct);
+        }, progress, confirm, limits, Origin.System, ct);
     }
 
     /// <summary>True when <paramref name="candidate"/> is <paramref name="root"/> itself or lies below it.</summary>
@@ -169,7 +150,7 @@ public static class ZipArchiver
     }
 
     private static ExtractResult ExtractCore(string zipPath, string targetDirectory, Func<string, string?> map, IProgress<ZipProgress>? progress,
-        Func<ExtractLimitBreach, bool>? confirm, ExtractLimits? limits, CancellationToken ct)
+        Func<ExtractLimitBreach, bool>? confirm, ExtractLimits? limits, Origin origin, CancellationToken ct)
     {
         using var zip = ZipFile.OpenRead(zipPath);
         var wanted = new List<(ZipArchiveEntry Entry, string Relative)>();
@@ -186,20 +167,20 @@ public static class ZipArchiver
             throw new ExtractLimitExceededException(breach);
         }
 
-        // Read once: every extracted file carries the archive's mark (S-10), so extracting doesn't launder a download.
-        var zoneMark = ZoneMark.Read(zipPath);
         Directory.CreateDirectory(targetDirectory);
         var total = files.Count;
         var done = 0;
         var extracted = 0;
         var unsafeCount = 0;
         var existing = 0;
+        var unmarked = 0;
         foreach (var (entry, relative) in wanted)
         {
             ct.ThrowIfCancellationRequested();
             var isDirectory = relative.EndsWith('/');
             var destination = Path.GetFullPath(Path.Combine(targetDirectory, relative.Replace('/', Path.DirectorySeparatorChar)));
-            if (relative.StartsWith('/') || Path.IsPathRooted(relative) || !IsInside(targetDirectory, destination)
+            // A colon in an entry name is an NTFS alternate data stream ('a.txt:Zone.Identifier'), as ZipFolder.IsSafeEntryName already refuses for browsing.
+            if (relative.StartsWith('/') || relative.Contains(':', StringComparison.Ordinal) || Path.IsPathRooted(relative) || !IsInside(targetDirectory, destination)
                 || PassesThroughLink(targetDirectory, destination))
             {
                 unsafeCount++;
@@ -230,7 +211,9 @@ public static class ZipArchiver
                     CopyCancellable(input, output, ct, entry.Length);
                 }
 
-                if (zoneMark is not null) ZoneMark.Write(destination, zoneMark);
+                // Every extracted file carries the archive's mark (S-10), so extracting doesn't launder a download; a file
+                // that can't take it is kept, but reported (S-30).
+                if (!origin.CarryMark(zipPath, destination)) unmarked++;
                 File.SetLastWriteTime(destination, entry.LastWriteTime.LocalDateTime);
             }
             catch
@@ -244,7 +227,7 @@ public static class ZipArchiver
         }
 
         progress?.Report(new ZipProgress(total, total, ""));
-        return new ExtractResult(targetDirectory, extracted, unsafeCount, existing);
+        return new ExtractResult(targetDirectory, extracted, unsafeCount, existing, unmarked);
     }
 
     private static void CopyCancellable(Stream input, Stream output, CancellationToken ct, long maxBytes = long.MaxValue)
@@ -312,7 +295,8 @@ public static class ZipArchiver
 
     /// <summary>
     /// True when a folder between <paramref name="root"/> (not included: the user picked it) and <paramref name="path"/>
-    /// (included) already exists as a junction or symlink, so writing there would land wherever the link points (S-19).
+    /// (included) already exists as a Link (junction, symlink, also one whose target cannot be read), so writing there
+    /// would land wherever the link points (S-19).
     /// </summary>
     private static bool PassesThroughLink(string root, string path)
     {
@@ -332,7 +316,7 @@ public static class ZipArchiver
                 return false; // nothing below a missing folder exists yet
             }
 
-            if (attributes.HasFlag(FileAttributes.ReparsePoint)) return true;
+            if (Links.Classify(current, attributes) is not null) return true;
         }
 
         return false;

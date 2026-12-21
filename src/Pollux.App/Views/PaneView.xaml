@@ -137,7 +137,7 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <TextBlock Text="⌕" VerticalAlignment="Center" Foreground="{ThemeResource PolluxMutedBrush}" />
-                    <TextBox x:Name="FilterBox" Grid.Column="1" PlaceholderText="filter… (Esc to clear)" BorderThickness="0" Background="Transparent" FontFamily="{StaticResource PolluxMono}" FontSize="12" MinHeight="26" Padding="0,4" TextChanged="FilterBox_TextChanged" KeyDown="FilterBox_KeyDown" />
+                    <TextBox x:Name="FilterBox" Grid.Column="1" PlaceholderText="filter… (Esc to clear)" BorderThickness="0" Background="Transparent" FontFamily="{StaticResource PolluxMono}" FontSize="12" MinHeight="26" Padding="0,4" TextChanged="FilterBox_TextChanged" KeyDown="FilterBox_KeyDown" PreviewKeyDown="FilterBox_PreviewKeyDown" />
                     <TextBlock x:Name="FilterCount" Grid.Column="2" VerticalAlignment="Center" FontFamily="{StaticResource PolluxMono}" FontSize="11" Foreground="{ThemeResource PolluxMutedBrush}" />
                 </Grid>
             </Border>

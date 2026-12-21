@@ -41,13 +41,53 @@ public sealed class SettingsStoreTests
     }
 
     [TestMethod]
+    public void TypeToFilterDefaultsToTypeAheadAndCanBeSwitchedToFilter()
+    {
+        Assert.AreEqual("typeAhead", SettingsStore.Parse("{}").Settings.Files.TypeToFilter);
+        Assert.AreEqual("typeAhead", SettingsStore.Parse("""{ "files": { "typeToFilter": null } }""").Settings.Files.TypeToFilter);
+        Assert.AreEqual("filter", SettingsStore.Parse("""{ "files": { "typeToFilter": "filter" } }""").Settings.Files.TypeToFilter);
+    }
+
+    [TestMethod]
+    public void AnUnknownTypeToFilterValueStillLoadsAndActsAsTypeAhead()
+    {
+        var result = SettingsStore.Parse("""{ "files": { "typeToFilter": "fuzzy" } }""");
+
+        Assert.IsTrue(result.IsValid, result.Error);
+        Assert.IsFalse(Core.Files.TypeToFilter.OpensFilter(result.Settings.Files.TypeToFilter, 'a', isHome: false, isSearchActive: false));
+    }
+
+    [TestMethod]
+    public void RemovedKeysInAnOldSettingsFileAreIgnored()
+    {
+        var result = SettingsStore.Parse("""
+            { "appearance": { "theme": "dark", "density": "Comfortable" }, "files": { "singleClickOpen": true, "showHidden": true } }
+            """);
+
+        Assert.IsTrue(result.IsValid, result.Error);
+        Assert.AreEqual(ThemeMode.Dark, result.Settings.Appearance.Theme);
+        Assert.IsTrue(result.Settings.Files.ShowHidden);
+    }
+
+    [TestMethod]
     public void PartialOverrideKeepsOtherDefaults()
     {
         var result = SettingsStore.Parse("""{ "appearance": { "theme": "dark" } }""");
 
         Assert.AreEqual(ThemeMode.Dark, result.Settings.Appearance.Theme);
-        Assert.AreEqual(Density.Compact, result.Settings.Appearance.Density);
         Assert.IsTrue(result.Settings.Files.FoldersFirst);
+    }
+
+    [TestMethod]
+    public void MenusAreBehindTheButtonWithTheCommandCenterByDefault()
+    {
+        var defaults = SettingsStore.Parse("{}").Settings.Appearance;
+        var result = SettingsStore.Parse("""{ "appearance": { "menuBar": "visible", "commandCenter": false } }""");
+
+        Assert.AreEqual(MenuBarMode.Compact, defaults.MenuBar);
+        Assert.IsTrue(defaults.CommandCenter);
+        Assert.AreEqual(MenuBarMode.Visible, result.Settings.Appearance.MenuBar);
+        Assert.IsFalse(result.Settings.Appearance.CommandCenter);
     }
 
     [TestMethod]
@@ -67,15 +107,51 @@ public sealed class SettingsStoreTests
     }
 
     [TestMethod]
-    public void InvalidJsonReportsErrorAndFallsBackToGivenSettings()
+    public void InvalidJsonReportsAnError()
     {
-        var previous = SettingsStore.Parse("""{ "files": { "showHidden": true } }""").Settings;
-
-        var result = SettingsStore.Parse("{ not json", previous);
+        var result = SettingsStore.Parse("{\n  \"files\": {}\n  \"sidebar\": {}\n}");
 
         Assert.IsFalse(result.IsValid);
-        Assert.IsNotNull(result.Error);
-        Assert.AreSame(previous, result.Settings);
+        StringAssert.EndsWith(result.Error, "(line 3)");
+    }
+
+    [TestMethod]
+    public void AWrongValueTypeReportsAnErrorWithItsPath()
+    {
+        var result = SettingsStore.Parse("""{ "files": { "showHidden": "yes" } }""");
+
+        Assert.IsFalse(result.IsValid);
+        StringAssert.EndsWith(result.Error, "($.files.showHidden)");
+        Assert.IsFalse(result.Error!.Contains("LineNumber", StringComparison.Ordinal));
+    }
+
+    [TestMethod]
+    public void ANullValueOfANumberOrSwitchMeansItsDefault()
+    {
+        var result = SettingsStore.Parse("""{ "appearance": { "fontSize": null, "mica": null }, "terminal": { "app": null } }""");
+
+        Assert.IsTrue(result.IsValid, result.Error);
+        Assert.AreEqual(13, result.Settings.Appearance.FontSize);
+        Assert.IsTrue(result.Settings.Appearance.Mica);
+        Assert.AreEqual("wt", result.Settings.Terminal.App);
+    }
+
+    [TestMethod]
+    public void ALiteralNullFileYieldsDefaults()
+    {
+        var result = SettingsStore.Parse("null");
+
+        Assert.IsTrue(result.IsValid, result.Error);
+        Assert.IsTrue(result.Settings.App.Resident);
+    }
+
+    [TestMethod]
+    public void TheLastOfTwoEqualKeysWins()
+    {
+        var result = SettingsStore.Parse("""{ "files": { "showHidden": false }, "files": { "showHidden": true } }""");
+
+        Assert.IsTrue(result.IsValid, result.Error);
+        Assert.IsTrue(result.Settings.Files.ShowHidden);
     }
 
     [TestMethod]
@@ -92,31 +168,16 @@ public sealed class SettingsStoreTests
     [TestMethod]
     public void SerializeRoundTrips()
     {
-        var original = SettingsStore.Parse("""{ "appearance": { "theme": "light", "accentColor": "#ff00aa" }, "recent": { "exclude": ["C:\\Temp"] } }""").Settings;
+        var original = SettingsStore.Parse("""{ "appearance": { "theme": "light", "accentColor": "#ff00aa" }, "files": { "typeToFilter": "filter" }, "recent": { "exclude": ["C:\\Temp"] } }""").Settings;
 
         var again = SettingsStore.Parse(SettingsStore.Serialize(original)).Settings;
 
         Assert.AreEqual(ThemeMode.Light, again.Appearance.Theme);
         Assert.AreEqual("#ff00aa", again.Appearance.AccentColor);
+        Assert.AreEqual("filter", again.Files.TypeToFilter);
         CollectionAssert.AreEqual(new[] { @"C:\Temp" }, again.Recent.Exclude);
     }
 
-    [TestMethod]
-    public void LoadCreatesFileWithDefaultsWhenMissing()
-    {
-        var dir = Directory.CreateTempSubdirectory();
-        try
-        {
-            var file = Path.Combine(dir.FullName, "settings.json");
-
-            var result = SettingsStore.Load(file);
-
-            Assert.IsTrue(result.IsValid);
-            Assert.IsTrue(File.Exists(file));
-            StringAssert.Contains(File.ReadAllText(file), "\"appearance\"");
-        }
-        finally { dir.Delete(true); }
-    }
     [TestMethod]
     public void ClipboardHistoryIsOffByDefault()
     {

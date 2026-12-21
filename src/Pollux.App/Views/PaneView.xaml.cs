@@ -178,7 +178,15 @@ public sealed partial class PaneView : UserControl
         // Programmatic, not Keyboard: the focus frame then only shows when the last input came from the keyboard,
         // so clicking into a Pane does not flash it around the selected row.
         if (container is not null) container.Focus(FocusState.Programmatic);
-        else List.Focus(FocusState.Programmatic);
+        else if (_visible.Count > 0) List.Focus(FocusState.Programmatic);
+        else
+        {
+            // An empty ListView holding the keyboard focus makes Windows activate this window again whenever it is
+            // deactivated, so a Snap overlay opened over it closed at once (#65). The Pane takes the focus instead;
+            // MainWindow.BuildContext counts it as the list.
+            IsTabStop = true;
+            Focus(FocusState.Programmatic);
+        }
     }
 
     // ---------------- tabs ----------------
@@ -666,7 +674,7 @@ public sealed partial class PaneView : UserControl
         var cts = _sizesCts = new CancellationTokenSource();
         _sizesWanted = true;
         var folders = _entries
-            .Where(e => e.IsDirectory && !e.Attributes.HasFlag(System.IO.FileAttributes.ReparsePoint) && (recomputeAll || !_folderSizes.ContainsKey(e.FullPath)))
+            .Where(e => e.IsDirectory && (recomputeAll || !_folderSizes.ContainsKey(e.FullPath)) && Links.Classify(e.FullPath, e.Attributes) is null)
             .Select(e => e.FullPath)
             .ToList();
         if (folders.Count == 0) return;
@@ -750,9 +758,9 @@ public sealed partial class PaneView : UserControl
     {
         if (_gitVerdict is not { Result.RepoRoot: { } root } v || v.Location != Tab.Location) return;
         // The repository root, not the browsed subfolder; network locations are refused by the gate (S-01).
-        if (GitGate.AddTrustedFolder(Settings.Files.TrustedFolders, root) is not { } trusted) return;
-        Settings.Files.TrustedFolders = trusted;
-        _host.Services.SaveSettings(); // SettingsChanged → ApplySettings asks the gate again, so letters appear
+        if (GitGate.AddTrustedFolder(Settings.Files.TrustedFolders, root) is null) return;
+        // SettingsChanged → ApplySettings asks the gate again, so letters appear.
+        _host.Services.UpdateSettings(s => s.Files.TrustedFolders = GitGate.AddTrustedFolder(s.Files.TrustedFolders, root) ?? s.Files.TrustedFolders);
     }
 
     private async Task LoadGitStatusAsync(TabModel tab, CancellationToken ct)
@@ -806,6 +814,18 @@ public sealed partial class PaneView : UserControl
         List.Visibility = Visibility.Visible;
         Header.Visibility = mode == ViewMode.Details ? Visibility.Visible : Visibility.Collapsed;
         if (hadFocus) FocusListSoon();
+    }
+
+    /// <summary>Whether <paramref name="d"/> sits in a control that moves with the arrow keys itself, or in another Pane.</summary>
+    private bool UsesArrowKeys(DependencyObject d)
+    {
+        for (var e = d; e is not null; e = VisualTreeHelper.GetParent(e))
+        {
+            if (e == this) return false;
+            if (e is PaneView or Microsoft.UI.Xaml.Controls.Primitives.Selector or TreeView or Microsoft.UI.Xaml.Controls.Primitives.RangeBase) return true;
+        }
+
+        return false;
     }
 
     private static bool IsWithin(DependencyObject d, DependencyObject root)
@@ -965,6 +985,15 @@ public sealed partial class PaneView : UserControl
         FilterBox.SelectAll();
     }
 
+    /// <summary>files.typeToFilter = filter: a letter typed in the list opens the Filter with it (or adds it to an open one), caret at the end.</summary>
+    internal void TypeIntoFilter(char c)
+    {
+        var text = (Tab.Filter ?? "") + c;
+        ShowFilter();
+        FilterBox.Text = text;
+        FilterBox.SelectionStart = text.Length;
+    }
+
     internal void CloseFilter()
     {
         Tab.Filter = null;
@@ -987,6 +1016,12 @@ public sealed partial class PaneView : UserControl
         Tab.Filter = FilterBox.Text;
         Tab.SelectedNames = [];
         Present(Tab);
+        if (FilterKeys.SelectsFirstMatch(Tab.Filter, _visible.Count))
+        {
+            List.SelectedItems.Clear();
+            List.SelectedItems.Add(_visible[0]);
+            List.ScrollIntoView(_visible[0]);
+        }
     }
 
     private void FilterBox_KeyDown(object sender, KeyRoutedEventArgs e)
@@ -1008,6 +1043,15 @@ public sealed partial class PaneView : UserControl
                 OpenSelected();
                 break;
         }
+    }
+
+    // Preview, not KeyDown: the TextBox has already deleted the last character when KeyDown arrives,
+    // so only here does an empty text mean the Backspace had nothing left to delete.
+    private void FilterBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Back || !FilterKeys.BackspaceCloses(FilterBox.Text)) return;
+        e.Handled = true;
+        CloseFilter();
     }
 
     // ---------------- list ----------------
@@ -1051,6 +1095,25 @@ public sealed partial class PaneView : UserControl
         List.SelectedItems.Clear();
         List.SelectedIndex = i;
         List.ScrollIntoView(_visible[i]);
+    }
+
+    /// <summary>
+    /// Up/Down with nothing selected: selects the last or first entry, which the ListView does not do by itself.
+    /// Focus may be anywhere in the window (right after start it is not in the list); only a control that uses the
+    /// arrow keys itself keeps them. Returns false when something is selected or such a control has focus.
+    /// </summary>
+    internal bool StartSelection(DependencyObject? focused, bool down)
+    {
+        if (Tab.IsHome || List.SelectedItems.Count > 0) return false;
+        if (focused is not null && !IsWithin(focused, List) && UsesArrowKeys(focused)) return false;
+        var i = SelectionStart.Index(_visible.Count, down);
+        if (i < 0) return true;
+        List.SelectedIndex = i;
+        List.ScrollIntoView(_visible[i]);
+        // Realizes the container scrolled to, so FocusList focuses the row and not just the list.
+        List.UpdateLayout();
+        FocusList();
+        return true;
     }
 
     /// <summary>Explorer-style type-ahead: typing selects the next entry starting with the typed text.</summary>
@@ -1107,8 +1170,8 @@ public sealed partial class PaneView : UserControl
         }
 
         var menu = Tab.IsRecycleBin ? ContextMenus.ForRecycleBin(_host, SelectedItems)
-            : Tab.Access.CanModify ? ContextMenus.ForSelection(_host, SelectedItems, Folder, HasSearchResults)
-            : ContextMenus.ForReadOnly(_host, SelectedItems, Tab.Kind);
+            : Tab.Access.CanModify ? ContextMenus.ForSelection(_host, SelectedItems, Folder)
+            : ContextMenus.ForReadOnly(_host, SelectedItems, Tab.Location);
         menu.ShowAt(List, e.GetPosition(List));
         e.Handled = true;
     }

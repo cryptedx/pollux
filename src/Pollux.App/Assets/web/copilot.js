@@ -126,7 +126,9 @@ function showApproval(m) {
   card.appendChild(buttons);
   approvals.set(m.id, card);
   append(card);
-  yes.focus();
+  // The prompt arrives when the model decides, not when the user acts: never pull focus away from the composer, or an Enter
+  // the user is typing would press Allow on a prompt they have not read.
+  if (!document.activeElement || document.activeElement === document.body) yes.focus();
 }
 
 let showList = false, showLog = false, stateOn = false, chatList = [], currentChat = '';

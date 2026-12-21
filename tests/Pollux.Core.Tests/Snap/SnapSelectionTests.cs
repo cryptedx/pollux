@@ -93,4 +93,53 @@ public sealed class SnapSelectionTests
         Assert.AreEqual(new PixelRect(2460, 100, 100, 50), SnapSelection.Repeat(last, new ScreenLayout([Primary]))?.Area);
         Assert.IsNull(SnapSelection.Repeat(new PixelRect(5000, 100, 50, 50), new ScreenLayout([Primary])));
     }
+
+    [TestMethod]
+    public void RepeatingOnAScaledMonitorKeepsThatMonitorAndItsScale()
+    {
+        // A 150 % laptop left of the primary one.
+        var laptop = new SnapMonitor(new PixelRect(-2880, 200, 2880, 1800), 1.5);
+        var last = new PixelRect(-2000, 500, 300, 200);
+
+        var again = SnapSelection.Repeat(last, new ScreenLayout([Primary, laptop]));
+
+        Assert.AreEqual(last, again?.Area);
+        Assert.AreEqual(1.5, again?.Monitor.Scale);
+    }
+
+    [TestMethod]
+    public void RepeatingAfterTheMonitorWasMovedTakesWhatTheNewArrangementShows()
+    {
+        // The right monitor was dragged 640 px down in Windows' display settings.
+        var moved = new SnapMonitor(new PixelRect(2560, 640, 1920, 1080), 1.0);
+        var layout = new ScreenLayout([Primary, moved]);
+
+        // Fully on the old position only: nothing left to take.
+        Assert.IsNull(SnapSelection.Repeat(new PixelRect(2600, 100, 200, 50), layout));
+        // Its centre is now on the moved monitor: cut to that monitor, not to the primary one it also overlaps.
+        var again = SnapSelection.Repeat(new PixelRect(2400, 600, 400, 100), layout);
+        Assert.AreEqual(new PixelRect(2560, 640, 240, 60), again?.Area);
+        Assert.AreEqual(moved, again?.Monitor);
+    }
+
+    [TestMethod]
+    public void RepeatingWithItsCentreOnAGoneMonitorUsesTheMonitorItOverlapsMost()
+    {
+        // Three monitors in a row, the middle one (2560..4480) unplugged; the area reached 100 px left and 300 px right.
+        var right = new SnapMonitor(new PixelRect(4480, 0, 1920, 1080), 1.25);
+        var last = new PixelRect(2460, 100, 2320, 80);
+
+        var again = SnapSelection.Repeat(last, new ScreenLayout([Primary, right]));
+
+        Assert.AreEqual(new PixelRect(4480, 100, 300, 80), again?.Area);
+        Assert.AreEqual(right, again?.Monitor);
+    }
+
+    [TestMethod]
+    public void RepeatingTheWholeMonitorAfterItWasReplacedByASmallerOneCutsToTheNewSize()
+    {
+        var smaller = new SnapMonitor(new PixelRect(0, 0, 1920, 1080), 1.0);
+
+        Assert.AreEqual(smaller.Bounds, SnapSelection.Repeat(Primary.Bounds, new ScreenLayout([smaller]))?.Area);
+    }
 }

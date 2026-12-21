@@ -19,6 +19,8 @@ public static class GitStatusCommand
         "-c", "core.hooksPath=NUL",
         "-c", "core.quotepath=off",
         "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal",
+        // A gitlink would start a child git inside the submodule, which reads the submodule's own config.
+        "--ignore-submodules=all",
     ];
 
     /// <summary>Variables set on the git process. GIT_ATTR_SOURCE needs git 2.40 or later; older versions ignore it.</summary>

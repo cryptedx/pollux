@@ -22,11 +22,32 @@ internal static class WebHost
     /// They are passed as options, not as WEBVIEW2_* environment variables, which every program Pollux starts would
     /// inherit (a WebView2 app opened from Pollux would get its profile and its dead proxy). UI thread only.
     /// </summary>
-    private static Task<CoreWebView2Environment> SharedEnvironment() =>
-        _environment ??= CoreWebView2Environment.CreateWithOptionsAsync(
+    private static Task<CoreWebView2Environment> SharedEnvironment()
+    {
+        if (_environment is null && Views.MainWindow.IsElevated) IgnoreInheritedWebViewVariables();
+        return _environment ??= CoreWebView2Environment.CreateWithOptionsAsync(
             "",
             Path.Combine(Core.PolluxPaths.Current().DataDirectory, "WebView2"),
             new CoreWebView2EnvironmentOptions { AdditionalBrowserArguments = WebViewPolicy.BrowserArguments }).AsTask();
+    }
+
+    private static readonly string[] InheritedWebViewVariables =
+    [
+        "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER", "WEBVIEW2_USER_DATA_FOLDER", "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE", "WEBVIEW2_CHANNEL_SEARCH_KIND", "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER",
+    ];
+
+    /// <summary>
+    /// The Admin Instance takes no WEBVIEW2_* variable from its environment: they override the options above (another
+    /// browser build, profile folder or browser arguments), and a process started by a non-elevated program may carry them.
+    /// </summary>
+    private static void IgnoreInheritedWebViewVariables()
+    {
+        foreach (var name in InheritedWebViewVariables)
+        {
+            Environment.SetEnvironmentVariable(name, null);
+        }
+    }
 
     /// <summary>Creates one of Pollux's own pages (terminal, notes, editor, Copilot Panel).</summary>
     public static Task<CoreWebView2> InitializeAsync(WebView2 view, string page, WebViewKind kind) =>

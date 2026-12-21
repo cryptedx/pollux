@@ -17,6 +17,7 @@ internal sealed partial class UpdatesWindow : Window
     private static Microsoft.UI.Dispatching.DispatcherQueueTimer? _scheduler;
     private static int _scheduledHours;
     private static App? _scheduleApp;
+    private static readonly UpgradeLedger Upgraded = new();
     private readonly App _app;
     private readonly Grid _root = new() { Padding = new Thickness(18, 8, 18, 14), RowSpacing = 10 };
     private readonly StackPanel _list = new() { Spacing = 2 };
@@ -98,7 +99,7 @@ internal sealed partial class UpdatesWindow : Window
     {
         var (_, output) = await RunWingetAsync(["upgrade", "--include-unknown", "--accept-source-agreements", "--disable-interactivity"], null);
         var ignored = new HashSet<string>(app.Services.Settings.Updates.IgnoredPackages, StringComparer.OrdinalIgnoreCase);
-        LastResult = WingetParser.ParseUpgrades(output).Where(p => !ignored.Contains(p.Id)).ToList();
+        LastResult = Upgraded.Filter(WingetParser.ParseUpgrades(output).Where(p => !ignored.Contains(p.Id)));
         ResultChanged?.Invoke();
         return output;
     }
@@ -145,8 +146,8 @@ internal sealed partial class UpdatesWindow : Window
         _updateAdmin.Click += async (_, _) => await UpdateSelectedAsync(elevated: true);
         _ignore.Click += (_, _) =>
         {
-            foreach (var p in Selected()) _app.Services.Settings.Updates.IgnoredPackages.Add(p.Id);
-            _app.Services.SaveSettings();
+            var ids = Selected().Select(p => p.Id).ToList();
+            _app.Services.UpdateSettings(s => s.Updates.IgnoredPackages.AddRange(ids));
             LastResult = LastResult.Where(p => !_app.Services.Settings.Updates.IgnoredPackages.Contains(p.Id)).ToList();
             Render(LastResult);
         };
@@ -228,10 +229,20 @@ internal sealed partial class UpdatesWindow : Window
         {
             // One elevated PowerShell runs all selected upgrades; Windows (or Delinea) asks for consent once.
             // The launch plan validates the ids and passes the script encoded, so nothing can break out of it (S-15).
-            _status.Text = Shell.Launch(new LaunchIntent.ElevatedWinget(selected.Select(p => p.Id).ToList())) ?? "running elevated in a separate window…";
+            _status.Text = "waiting for the elevated window…";
+            var (exit, error) = await Task.Run(() => Shell.LaunchAndWait(new LaunchIntent.ElevatedWinget(selected.Select(p => p.Id).ToList())));
+            if (exit is null)
+            {
+                _status.Text = error ?? "could not start the elevated window";
+                _busy = false;
+                UpdateButtons();
+                return;
+            }
 
+            // Exit 0: every upgrade succeeded. Otherwise winget's own re-check below tells what is still outdated.
+            if (exit == 0) foreach (var p in selected) Upgraded.Record(p);
             _busy = false;
-            UpdateButtons();
+            await CheckAsync();
             return;
         }
 
@@ -239,6 +250,7 @@ internal sealed partial class UpdatesWindow : Window
         {
             _status.Text = $"updating {p.Name}…";
             var (code, _) = await RunWingetAsync(["upgrade", "--id", p.Id, "--exact", "--accept-source-agreements", "--accept-package-agreements", "--disable-interactivity"], line => DispatcherQueue.TryEnqueue(() => Append(line)));
+            if (code == 0) Upgraded.Record(p);
             Append(code == 0 ? $"✓ {p.Id} updated" : $"✗ {p.Id} failed (exit {code}) — try 'Update selected as admin'");
         }
 

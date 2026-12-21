@@ -1,48 +1,14 @@
-using System.IO.Enumeration;
-
 namespace Pollux.Core.Files;
 
-/// <summary>Computes the total size of folders: recursive, skipping reparse points (no loops) and tolerating access denied.</summary>
+/// <summary>Computes the total size of folders: recursive, never entering Links (no loops) and tolerating access denied.</summary>
 public static class FolderSizer
 {
-    private static readonly EnumerationOptions Options = new()
-    {
-        AttributesToSkip = 0,
-        IgnoreInaccessible = true,
-        RecurseSubdirectories = false,
-        ReturnSpecialDirectories = false,
-    };
-
-    /// <summary>Bytes of all files below <paramref name="folder"/>. Folders that are reparse points (junctions, symlinks) are not entered.</summary>
-    public static long Measure(string folder, CancellationToken cancellationToken = default)
-    {
-        long total = 0;
-        var pending = new Stack<string>();
-        pending.Push(folder);
-        while (pending.Count > 0)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var dir = pending.Pop();
-            try
-            {
-                var entries = new FileSystemEnumerable<(bool IsDirectory, bool IsReparse, long Length, string Path)>(
-                    dir,
-                    (ref FileSystemEntry e) => (e.IsDirectory, e.Attributes.HasFlag(FileAttributes.ReparsePoint), e.IsDirectory ? 0 : e.Length, e.IsDirectory ? e.ToFullPath() : ""),
-                    Options);
-                foreach (var e in entries)
-                {
-                    if (!e.IsDirectory) total += e.Length;
-                    else if (!e.IsReparse) pending.Push(e.Path);
-                }
-            }
-            catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
-            {
-                // A folder we cannot read counts as empty.
-            }
-        }
-
-        return total;
-    }
+    /// <summary>
+    /// Bytes of all files below <paramref name="folder"/>. Links (junctions, symlinks) count nothing and are not entered;
+    /// a folder that cannot be read counts as empty. Throws <see cref="OperationCanceledException"/> when cancelled.
+    /// </summary>
+    public static long Measure(string folder, CancellationToken cancellationToken = default) =>
+        Links.Walk(folder, cancellationToken: cancellationToken).Where(e => !e.IsLink && !e.Entry.IsDirectory).Sum(e => e.Entry.Size);
 
     /// <summary>
     /// Measures each folder (a few at a time) and reports it through <paramref name="onMeasured"/> as soon as it is done.

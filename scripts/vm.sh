@@ -31,11 +31,22 @@ usage: scripts/vm.sh <command> [args]
       [--shared-profile]   with WebView2 remote debugging; command ids are passed as --command. Own profile
                            under <clone>\profile, seeded from the real one, unless --shared-profile.
   command <id>...          hand command ids to the running clone's Pollux (e.g. copilot.togglePanel).
+  set <key> <value>        change the current clone's settings.json, seeding its profile like run does:
+                           set snap.enabled true; set snap.folder 'C:\dev\x' (text that is not JSON is a string).
   shot [--window]          screenshot the VM desktop (or only the clone's Pollux window) to a PNG on the Mac;
                            prints its path.
+  click <x> <y>            real mouse click (--right, --double) at pixel x y of a full-desktop shot PNG.
+  drag <x1> <y1> <x2> <y2> real press at x1 y1, glide to x2 y2, release; starts WinUI drag gestures.
+      [--mid <keys>] [--slow]  --mid holds keys (space, ctrl+shift) only once the drag has started; --slow waits
+                           for the drag to start and hovers at the target (drags out of an app, file drops).
+  wheel <x> <y> <notches>  real mouse wheel over x y, positive = up. click/drag/wheel take --hold <ctrl+shift...>.
+  keys <key>...            real keystrokes to the window in front: win+alt+s, ctrl+shift+p, enter, print, f5;
+                           text:<string> types it, sleep:<ms> waits. Input hits whatever is there: shot first.
   panel-eval <js>...       evaluate JavaScript in the Copilot panel page over CDP; prints one JSON line each.
   panel-shot               PNG of the Copilot panel page itself; prints its path.
   cdp <args>...            scripts/cdp.mjs through the tunnel (e.g. cdp --page notes list).
+  ps <file.ps1> [<arg>]... upload a local PowerShell script, run it over ssh (-File, no desktop), print its output
+                           and delete it; exits with its code. Args are safe tokens; anything else goes in the file.
   test [<project>]...      dotnet test in the current clone (default: both test projects).
   stop                     stop the current clone's processes.
   status                   list clones, the current one (*), and their running processes.
@@ -56,6 +67,7 @@ safe() {
   [[ "$1" =~ $SAFE_TOKEN ]] || die "unsupported characters in '$1'"
   printf '%s' "$1"
 }
+SETTINGS_KEY='^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)*$'
 
 # Runs a script from scripts/vm on the VM: remote_ps <script> [args...]
 remote_ps() {
@@ -102,6 +114,17 @@ cdp() {
   command -v node >/dev/null || die "node is needed on the Mac for CDP"
   open_tunnel
   node "$REPO_DIR/scripts/cdp.mjs" --port "$LOCAL_CDP_PORT" "$@"
+}
+
+# Real mouse or keyboard input in the VM desktop: send_input <click|drag|wheel|keys> [-Name value ...]
+send_input() {
+  sync_tools
+  remote_ps session.ps1 input.ps1 -Do "$@"
+}
+
+# Base64 of the arguments, NUL-separated: carries spaces and quotes through the remote command line.
+encode_args() {
+  printf '%s\0' "$@" | base64 | tr -d '\n'
 }
 
 [[ $# -gt 0 ]] || { usage; exit 1; }
@@ -166,6 +189,13 @@ case $CMD in
     remote_ps session.ps1 start.ps1 -Dir "$(safe "$(clone_dir)")" -Commands "$ids"
     ;;
 
+  set)
+    [[ $# -eq 2 ]] || die "usage: set <key> <value> (e.g. set snap.enabled true)"
+    [[ $1 =~ $SETTINGS_KEY ]] || die "set: '$1' is not a dotted settings key like snap.folder"
+    sync_tools
+    remote_ps vm.ps1 -Action set -Root "'$VM_ROOT'" ${SLUG:+-Slug "$SLUG"} -Key "$1" -Value "$(encode_args "$2")"
+    ;;
+
   shot)
     window=
     sync_tools
@@ -180,6 +210,35 @@ case $CMD in
     echo "$out/$name"
     ;;
 
+  click|drag|wheel)
+    case $CMD in
+      click) names=(X Y); usage_line='click [--right|--double] [--hold <mods>] <x> <y>' ;;
+      drag) names=(X Y ToX ToY); usage_line='drag [--hold <mods>] [--mid <keys>] [--slow] <x1> <y1> <x2> <y2>' ;;
+      wheel) names=(X Y Notches); usage_line='wheel [--hold <mods>] <x> <y> <notches>' ;;
+    esac
+    params=()
+    while [[ $# -gt 0 && $1 == --* ]]; do
+      case $1 in
+        --hold) params+=(-Hold "$(safe "${2:?--hold needs modifiers, e.g. ctrl+shift}")"); shift 2 ;;
+        --right|--double) [[ $CMD == click ]] || die "usage: $usage_line"; params+=("-${1#--}"); shift ;;
+        --slow) [[ $CMD == drag ]] || die "usage: $usage_line"; params+=(-Slow); shift ;;
+        --mid) [[ $CMD == drag ]] || die "usage: $usage_line"; params+=(-Mid "$(safe "${2:?--mid needs keys, e.g. space}")"); shift 2 ;;
+        *) die "usage: $usage_line" ;;
+      esac
+    done
+    [[ $# -eq ${#names[@]} ]] || die "usage: $usage_line"
+    for name in "${names[@]}"; do
+      [[ $1 =~ ^[0-9]+$ || ( $name == Notches && $1 =~ ^-[0-9]+$ ) ]] || die "$CMD: '$1' is not a pixel (or notch) count"
+      params+=("-$name" "$1"); shift
+    done
+    send_input "$CMD" "${params[@]}"
+    ;;
+
+  keys)
+    [[ $# -gt 0 ]] || die "usage: keys <key>... (e.g. keys win+alt+s, keys text:hello enter)"
+    send_input keys -Spec "$(encode_args "$@")"
+    ;;
+
   panel-eval)
     [[ $# -gt 0 ]] || die "usage: panel-eval <js>..."
     cdp eval "$@"
@@ -191,6 +250,22 @@ case $CMD in
     ;;
 
   cdp) cdp "$@" ;;
+
+  ps)
+    [[ $# -gt 0 && -f $1 ]] || die "usage: ps <file.ps1> [<arg>]..."
+    src=$1; shift
+    script_args=; for a in "$@"; do script_args="$script_args $(safe "$a")"; done
+    base=$(basename "$src" .ps1); base=${base//[^A-Za-z0-9._-]/-}
+    vmfile="$TOOLS\\ps-$$-$base.ps1"
+    tmp=$(mktemp -d "${TMPDIR%/}/pollux-vm-ps.XXXXXX")
+    # With a BOM PowerShell 5 reads the script as UTF-8; without one, as the ANSI code page.
+    if [[ $(head -c 3 "$src" | od -An -tx1 | tr -d ' \n') == efbbbf ]]; then cp "$src" "$tmp/script.ps1"
+    else { printf '\357\273\277'; cat "$src"; } > "$tmp/script.ps1"; fi
+    ssh "$VM_HOST" "New-Item -ItemType Directory -Force -Path '$TOOLS' | Out-Null" || die "cannot reach $VM_HOST over ssh"
+    scp -q "$tmp/script.ps1" "$VM_HOST:$(printf '%s' "$vmfile" | tr '\\' '/')"
+    rm -rf "$tmp"
+    ssh "$VM_HOST" "[Console]::OutputEncoding = New-Object Text.UTF8Encoding \$false; powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File '$vmfile'$script_args; \$rc = \$LASTEXITCODE; Remove-Item '$vmfile'; exit \$rc"
+    ;;
 
   test)
     projects=

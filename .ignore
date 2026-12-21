@@ -1,0 +1,5 @@
+# Vendored, minified web bundles: ripgrep (and with it Claude Code's Grep tool) skips them, since a single
+# line runs to 185,000 characters. Search inside them with rg --no-ignore.
+src/Pollux.App/Assets/web/monaco/
+src/Pollux.App/Assets/web/xterm/
+src/Pollux.App/Assets/web/jsqr/

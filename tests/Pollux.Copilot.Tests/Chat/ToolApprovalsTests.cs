@@ -44,4 +44,22 @@ public sealed class ToolApprovalsTests
         Assert.IsTrue(await second);
         Assert.IsFalse(first.IsCompleted);
     }
+
+    [TestMethod]
+    public void AnIdFromOneChatDoesNotAnswerAPromptOfAnother()
+    {
+        // S-30: ids are bound to their Chat, so the first prompt of Chat A and of Chat B never share an id.
+        var askedA = new List<ToolApprovalRequest>();
+        var askedB = new List<ToolApprovalRequest>();
+        var chatA = new ToolApprovals(askedA.Add);
+        var chatB = new ToolApprovals(askedB.Add);
+
+        _ = chatA.AskAsync(new ToolApprovalRequest("", "shell", "Run", "dir"));
+        var b = chatB.AskAsync(new ToolApprovalRequest("", "shell", "Run", "del x"));
+
+        Assert.AreNotEqual(askedA[0].Id, askedB[0].Id);
+        Assert.IsFalse(chatB.Answer(askedA[0].Id, approved: true), "Chat B does not know Chat A's prompt.");
+        Assert.IsFalse(b.IsCompleted);
+        Assert.IsTrue(chatB.Answer(askedB[0].Id, approved: false));
+    }
 }

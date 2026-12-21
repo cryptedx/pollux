@@ -74,4 +74,14 @@ public sealed class WebMessage
         var number = value.GetDouble(); // never throws for a JSON number; huge values become large doubles or infinity
         return (short)Math.Clamp(Math.Floor(number), 1, MaxTerminalSize);
     }
+
+    /// <summary>
+    /// The number field <paramref name="name"/> as an index below <paramref name="count"/>; null when missing, not a
+    /// whole number or out of range. Pages name items by index so the host never takes a path from them.
+    /// </summary>
+    public int? Index(string name, int count)
+    {
+        if (!_root.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.Number || !value.TryGetInt32(out var index)) return null;
+        return index >= 0 && index < count ? index : null;
+    }
 }

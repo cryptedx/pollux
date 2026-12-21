@@ -2,10 +2,11 @@ namespace Pollux.Core.Settings;
 
 public enum ThemeMode { System, Light, Dark }
 
-public enum Density { Compact, Comfortable }
-
 /// <summary>What a file list sorts by: a built-in column, or (from <see cref="Dimensions"/> on) a shell property column.</summary>
 public enum SortColumn { Name, Modified, Type, Size, Created, Attributes, Extension, Dimensions, Duration, Authors, Title, FileVersion, Company, DateTaken }
+
+/// <summary>How the title bar shows the menus: as a menu bar, behind a ☰ button, or not at all.</summary>
+public enum MenuBarMode { Visible, Compact, Hidden }
 
 /// <summary>How the Details view groups its rows under headers.</summary>
 public enum GroupBy { None, Type, Modified }
@@ -121,11 +122,14 @@ public sealed class AppearanceSettings
     public ThemeMode Theme { get; set; } = ThemeMode.System;
     /// <summary>Hex color like "#0f6cbd"; null follows the Windows accent color.</summary>
     public string? AccentColor { get; set; }
-    public Density Density { get; set; } = Density.Compact;
     public string UiFont { get; set; } = "Segoe UI Variable Text";
     public string MonoFont { get; set; } = "Cascadia Mono";
     public double FontSize { get; set; } = 13;
     public bool Mica { get; set; } = true;
+    /// <summary>The ☰ button by default; Visible collapses to it by itself when the window is too narrow.</summary>
+    public MenuBarMode MenuBar { get; set; } = MenuBarMode.Compact;
+    /// <summary>A search box in the middle of the title bar that opens the command palette.</summary>
+    public bool CommandCenter { get; set; } = true;
 }
 
 public sealed class AppSettings
@@ -168,7 +172,8 @@ public sealed class FilesSettings
     public string DateFormat { get; set; } = "yyyy-MM-dd HH:mm";
     public bool ConfirmDelete { get; set; }
     public bool ConfirmPermanentDelete { get; set; } = true;
-    public bool SingleClickOpen { get; set; }
+    /// <summary>"typeAhead": typing in the file list selects the next match. "filter": it opens the Filter with the typed letter.</summary>
+    public string TypeToFilter { get; set; } = Files.TypeToFilter.TypeAhead;
     /// <summary>Compute folder sizes automatically in folders on local drives (otherwise on demand).</summary>
     public bool AutoFolderSizes { get; set; }
     /// <summary>Show git status letters (M/A/U/…) and dim ignored files in repositories. Runs git.exe locally.</summary>
@@ -178,7 +183,7 @@ public sealed class FilesSettings
     /// <summary>Set once Trusted Folders were seeded from the Bookmarks (first start after the update), so seeding never repeats.</summary>
     public bool TrustedFoldersSeeded { get; set; }
     /// <summary>"pollux": own transfer queue with progress in the status bar. "windows": the shell's copy dialogs.</summary>
-    public string OperationEngine { get; set; } = "pollux";
+    public string OperationEngine { get; set; } = Operations.OperationEngine.Pollux;
     /// <summary>When a file already exists at the target (Pollux engine only).</summary>
     public Operations.ConflictPolicy ConflictPolicy { get; set; } = Operations.ConflictPolicy.Ask;
     /// <summary>Seconds before a slow (e.g. network) folder shows a timeout hint.</summary>

@@ -6,6 +6,7 @@ using Pollux.App.Views;
 using Pollux.Core.Clipboard;
 using Pollux.Core.Files;
 using Pollux.Core.Inbox;
+using Pollux.Core.Operations;
 
 namespace Pollux.App.Services;
 
@@ -47,6 +48,7 @@ internal static class ExtraFeatures
 
     public static void ApplySettings(App app)
     {
+        // Admin Instance: both are off in its Effective Settings, and the desktop stays as the normal Pollux left it.
         if (MainWindow.IsElevated) return;
         if (app.Services.Settings.Inbox.HideDesktopIcons) DesktopIcons.SetVisible(false);
         UpdatesWindow.Schedule(app);
@@ -58,6 +60,7 @@ internal static class ExtraFeatures
         _clipboardStack?.Close();
         ClipboardPasteBack.Shutdown();
         SnapService.Shutdown();
+        SpaceMapWindow.Shutdown();
         _notes?.SaveNow();
         _notes?.Close();
         _updates?.Close();
@@ -137,8 +140,7 @@ internal static class ExtraFeatures
         var visible = DesktopIcons.AreVisible();
         if (visible is null) { window.ShowToast("Desktop not found"); return; }
         DesktopIcons.SetVisible(!visible.Value);
-        app.Services.Settings.Inbox.HideDesktopIcons = visible.Value;
-        app.Services.SaveSettings();
+        app.Services.UpdateSettings(s => s.Inbox.HideDesktopIcons = visible.Value);
         window.ShowToast(visible.Value ? "Desktop icons hidden — Inbox: Ctrl+Shift+P › Inbox" : "Desktop icons visible");
     }
 
@@ -177,7 +179,7 @@ internal static class ExtraFeatures
         var text = new TextBlock { FontFamily = Ui.Mono, FontSize = 12, TextWrapping = TextWrapping.Wrap };
         text.Text = string.Join(Environment.NewLine, plan.GroupBy(p => p.Category).Select(g => $"{g.Key} ({g.Count()}): {string.Join(", ", g.Take(6).Select(m => Path.GetFileName(m.Source)))}{(g.Count() > 6 ? ", …" : "")}"));
         var content = new StackPanel { Spacing = 10 };
-        content.Children.Add(new TextBlock { Text = $"Move {plan.Count} item(s) from the Desktop into {target}\\<category>? Shortcuts and folders stay. Undo with Ctrl+Z in Explorer.", TextWrapping = TextWrapping.Wrap });
+        content.Children.Add(new TextBlock { Text = $"Move {plan.Count} item(s) from the Desktop into {target}\\<category>? Shortcuts and folders stay, and a name that is taken there keeps both. Ctrl+Z undoes the whole sort.", TextWrapping = TextWrapping.Wrap });
         content.Children.Add(new ScrollViewer { Content = text, MaxHeight = 300 });
         var dialog = new ContentDialog
         {
@@ -190,12 +192,11 @@ internal static class ExtraFeatures
             RequestedTheme = Theme.Current,
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
-        foreach (var group in plan.GroupBy(p => p.TargetDirectory))
-        {
-            Directory.CreateDirectory(group.Key);
-            Shell.Move(window.Hwnd, group.Select(m => m.Source).ToList(), group.Key);
-        }
-
-        window.ShowToast($"Sorted {plan.Count} item(s) into {target}");
+        // One Transfer per category through the queue, recorded as one undo; the category folders are made as needed.
+        var requests = plan.GroupBy(p => p.TargetDirectory, StringComparer.OrdinalIgnoreCase)
+            .Select(g => new TransferRequest(TransferKind.Move, [.. g.Select(m => m.Source)], g.Key, ConflictPolicy.Rename))
+            .ToList();
+        var result = await window.Files.TransferAll(requests, plan.Count == 1 ? "Sort Inbox: 1 item" : $"Sort Inbox: {plan.Count} items");
+        window.ShowToast(result.Ok ? $"Sorted {plan.Count} item(s) into {target} — Ctrl+Z undoes it" : $"Sort Inbox: {result.Error}", result.Ok ? 4 : 8);
     }
 }

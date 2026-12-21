@@ -2,11 +2,14 @@ namespace Pollux.Core.Files;
 
 public enum LinkKind { Shortcut, Symlink, Junction }
 
-/// <summary>Naming, validation and display text for links (.lnk shortcuts, symlinks, junctions). No file system access.</summary>
-public static class Links
+/// <summary>
+/// Everything Pollux knows about links. This part: naming, validation and display text for the Create Link command
+/// (.lnk shortcuts, symlinks, junctions), without file system access. <c>Links.Disk.cs</c>: what a Link is on disk,
+/// where it points and how folders are walked without entering one.
+/// </summary>
+public static partial class Links
 {
     private const int ErrorPrivilegeNotHeld = 1314;
-    private static readonly string[] Reserved = ["CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"];
 
     /// <summary>"name - Shortcut.lnk", "name - Link.ext"; a number is added until <paramref name="exists"/> is false.</summary>
     public static string SuggestName(LinkKind kind, string sourceName, bool isDirectory, Func<string, bool> exists)
@@ -28,15 +31,7 @@ public static class Links
     }
 
     /// <summary>Null if the name is usable as a file name, otherwise the reason.</summary>
-    public static string? ValidateName(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name)) return "Name is empty";
-        if (name.IndexOfAny(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) >= 0) return "Name contains invalid characters";
-        if (name.EndsWith('.') || name.EndsWith(' ')) return "Name must not end with a dot or space";
-        var stem = name.Split('.')[0].TrimEnd();
-        if (Reserved.Contains(stem, StringComparer.OrdinalIgnoreCase)) return "Name is reserved by Windows";
-        return null;
-    }
+    public static string? ValidateName(string name) => Navigation.WinPath.ValidateFileName(name);
 
     /// <summary>Null if a link to <paramref name="sourcePath"/> may be created in <paramref name="destFolder"/>, otherwise the reason.</summary>
     public static string? Validate(LinkKind kind, string sourcePath, bool sourceIsDirectory, string destFolder)
@@ -63,8 +58,21 @@ public static class Links
     public static string Describe(LinkKind? kind, string? target) =>
         kind is null || string.IsNullOrEmpty(target) ? "" : $"{kind} → {CleanTarget(target)}";
 
-    /// <summary>Removes the NT namespace prefix junction targets may carry.</summary>
-    public static string CleanTarget(string target) => target.StartsWith(@"\??\", StringComparison.Ordinal) ? target[4..] : target;
+    /// <summary>Removes the device prefix link targets may carry: \\?\C:\x and \??\C:\x become C:\x, \\?\UNC\server\share becomes \\server\share.</summary>
+    public static string CleanTarget(string target)
+    {
+        foreach (var unc in (string[])[@"\\?\UNC\", @"\??\UNC\"])
+        {
+            if (target.StartsWith(unc, StringComparison.OrdinalIgnoreCase)) return @"\\" + target[unc.Length..];
+        }
+
+        foreach (var prefix in (string[])[@"\\?\", @"\??\"])
+        {
+            if (target.StartsWith(prefix, StringComparison.Ordinal)) return target[prefix.Length..];
+        }
+
+        return target;
+    }
 
     private static bool IsUnc(string path) => path.StartsWith(@"\\", StringComparison.Ordinal) && !path.StartsWith(@"\\?\", StringComparison.Ordinal);
 

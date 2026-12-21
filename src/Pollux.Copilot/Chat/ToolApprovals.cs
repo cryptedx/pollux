@@ -40,8 +40,9 @@ public enum ApprovalAnswer
 /// Decides the tool requests of one Chat in three places (spec "Guard Rules"):
 /// <list type="bullet">
 /// <item>the pre-tool-use hook (<see cref="PreToolUseAsync"/>) runs before every tool call in every Permission Mode: in Plan
-/// mode only read tools pass; a blocked request is denied, an always-ask request is asked in the Copilot Panel (Allow once /
-/// Deny), anything else is left to the Permission Mode;</item>
+/// mode only calls that change nothing pass (<see cref="ToolRequest.Changes"/>, decided by <see cref="GuardRequests"/>); a
+/// blocked request is denied, an always-ask request is asked in the Copilot Panel (Allow once / Deny), anything else is
+/// left to the Permission Mode;</item>
 /// <item>the permission requests of the CLI (<see cref="DecideAsync"/>, also the fallback should the hook not run): the same
 /// rules, and in Manual mode every remaining request is asked (Allow once / Allow for this Chat / Deny);</item>
 /// <item>the Pollux file tools themselves right before Pollux acts (<see cref="AuthorizeAsync"/>).</item>
@@ -84,14 +85,6 @@ public sealed class ToolApprovals(
     /// <summary>How long a prompt waits for the user by default.</summary>
     public static TimeSpan DefaultAnswerTimeout { get; } = TimeSpan.FromMinutes(15);
 
-    /// <summary>The tools Plan mode keeps: they read, or only steer the session itself.</summary>
-    private static readonly HashSet<string> PlanTools = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "view", "read", "read_file", "show_file", "ls", "list_dir", "list_directory", "grep", "glob", "rg", "search", "find",
-        "web_fetch", "web_search", "fetch", "pollux_read_panes",
-        "ask_user", "task_complete", "exit_plan_mode", "report_intent", "task", "read_agent", "list_agents", "skill",
-    };
-
     private sealed record OpenPrompt(TaskCompletionSource<ApprovalAnswer> Answer, bool CanAllowForChat);
 
     private readonly record struct Reply(ApprovalAnswer Answer, bool TimedOut)
@@ -128,6 +121,9 @@ public sealed class ToolApprovals(
     private readonly ToolCallLedger _ledger = new();
     private readonly ChatGuard _guard = guard ?? new ChatGuard();
     private readonly TimeSpan _timeout = answerTimeout ?? DefaultAnswerTimeout;
+    // Ids are "t<random>-<counter>": the random part binds them to this Chat, so an id from another Chat (or an
+    // earlier instance of this one) never answers a prompt here (S-30).
+    private readonly string _idPrefix = "t" + Convert.ToHexStringLower(System.Security.Cryptography.RandomNumberGenerator.GetBytes(4)) + "-";
     private int _next;
 
     /// <summary>The Chat's Guard Rules.</summary>
@@ -145,7 +141,7 @@ public sealed class ToolApprovals(
 
     private async Task<Reply> AskForAsync(ToolApprovalRequest request, CancellationToken cancellationToken)
     {
-        var id = "t" + Interlocked.Increment(ref _next).ToString(CultureInfo.InvariantCulture);
+        var id = _idPrefix + Interlocked.Increment(ref _next).ToString(CultureInfo.InvariantCulture);
         var answer = new TaskCompletionSource<ApprovalAnswer>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[id] = new OpenPrompt(answer, request.CanAllowForChat);
         ask(request with { Id = id });
@@ -213,7 +209,7 @@ public sealed class ToolApprovals(
     private async Task<Judgement> PreOtherToolUseAsync(PreToolUseHookInput input)
     {
         var request = GuardRequests.FromHook(input.ToolName, input.ToolArgs);
-        if (Screen(!PlanTools.Contains(input.ToolName), () => _guard.Evaluate(request),
+        if (Screen(request.Changes, () => _guard.Evaluate(request),
                 (decision, by, reason) => Record(Entry(input.ToolName, request), decision, by, reason), out var verdict) is { } denied)
         {
             return denied;
@@ -267,7 +263,8 @@ public sealed class ToolApprovals(
 
 #pragma warning disable GHCP001 // Experimental SDK API, pinned together with the CLI version (ADR 0005).
     /// <summary>
-    /// A permission request of the CLI: in Plan mode anything but a read → rejected; blocked by the Guard Rules → rejected;
+    /// A permission request of the CLI: in Plan mode a call that can change something → rejected (the same classification
+    /// as the hook's, stricter where the request names a tool it cannot vouch for); blocked by the Guard Rules → rejected;
     /// already approved by the user in the hook → approved; a plain request of the Permission Mode allowed for this Chat →
     /// approved; otherwise asked (with the Guard Rules' reason when they are why).
     /// </summary>
@@ -285,7 +282,7 @@ public sealed class ToolApprovals(
     {
         var guarded = GuardRequests.FromPermission(request);
         var key = Key(guarded);
-        if (Screen(guarded.Kind is not (ToolKind.Read or ToolKind.Url), () => _guard.Evaluate(guarded),
+        if (Screen(guarded.Changes, () => _guard.Evaluate(guarded),
                 (decision, by, reason) => Settle(_ledger.TakeAwaiting(key), Entry(request.Kind, guarded), decision, by, reason), out var verdict) is { } denied)
         {
             return denied;
@@ -535,10 +532,13 @@ public sealed class ToolApprovals(
 
     private static PreToolUseHookOutput Deny(string reason) => new() { PermissionDecision = "deny", PermissionDecisionReason = reason };
 
-    /// <summary>What makes two requests "the same" for Allow for this Chat: kind and command text, or kind, paths and URLs.</summary>
+    /// <summary>
+    /// What makes two requests "the same" for Allow for this Chat: kind and command text, or kind, paths and URLs; a request
+    /// of kind Other has neither, so the tool's name tells one from another.
+    /// </summary>
     private static string Key(ToolRequest r) => r.Kind == ToolKind.Shell
         ? "shell\n" + r.Command
-        : r.Kind + "\n" + string.Join("\n", r.Paths) + "\n" + string.Join("\n", r.Urls);
+        : r.Kind + "\n" + string.Join("\n", r.Paths) + "\n" + string.Join("\n", r.Urls) + (r.Tool is null ? "" : "\n" + r.Tool);
 
     /// <summary>
     /// What makes two Pollux file tool calls "the same": the tool and its detail. Never equal to a key of a

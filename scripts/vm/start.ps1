@@ -5,9 +5,7 @@
   -Restart stops the Pollux processes of every clone under the same root and starts this clone's with remote
   debugging on -Port, so scripts/cdp.mjs can reach its WebView2 pages. Without -Restart the command ids go to the
   running instance the way a second launch does.
-  The clone runs with its own profile (APPDATA/LOCALAPPDATA under <clone>\profile, seeded once from the real
-  %APPDATA%\Pollux) so it never writes the settings, workspaces or logs of an installed Pollux. -SharedProfile
-  uses the real profile instead.
+  The clone runs with its own profile (profile.ps1) unless -SharedProfile uses the real one.
 #>
 param(
     [Parameter(Mandatory)] [string]$Log,
@@ -50,17 +48,12 @@ try {
     foreach ($p in $others) { Say "Note: another Pollux runs too (pid $($p.Id), $($p.Path)); it is left alone." }
 
     if (-not $SharedProfile) {
-        $profileDir = Join-Path $Dir 'profile'
-        $roaming = Join-Path $profileDir 'Roaming'
-        $local = Join-Path $profileDir 'Local'
-        if (-not (Test-Path $roaming)) {
-            New-Item -ItemType Directory -Force $roaming, $local | Out-Null
-            $real = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'Pollux'
-            if (Test-Path $real) { Copy-Item $real $roaming -Recurse; Say "Seeded profile from $real" }
-        }
-        $env:APPDATA = $roaming
-        $env:LOCALAPPDATA = $local
-        Say "Profile: $profileDir"
+        . (Join-Path $PSScriptRoot 'profile.ps1')
+        $own = Initialize-CloneProfile $Dir
+        if ($own.SeededFrom) { Say "Seeded profile from $($own.SeededFrom)" }
+        $env:APPDATA = $own.Roaming
+        $env:LOCALAPPDATA = $own.Local
+        Say "Profile: $($own.Dir)"
     }
     $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$Port"
 

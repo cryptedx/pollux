@@ -37,11 +37,11 @@ public sealed class KeybindingTests
 
     private static readonly CommandDefinition[] Commands =
     [
-        new("palette.show", "Show Command Palette", "ctrl+shift+p"),
-        new("filter.show", "Filter Current Folder", "ctrl+f"),
-        new("filter.close", "Close Filter", "escape", "filterFocused"),
-        new("selection.clear", "Clear Selection", "escape", "!filterFocused"),
-        new("tab.new", "New Tab", "ctrl+t"),
+        new("palette.show", "Show Command Palette", CommandScope.Anywhere, "ctrl+shift+p"),
+        new("filter.show", "Filter Current Folder", CommandScope.Selection, "ctrl+f"),
+        new("filter.close", "Close Filter", CommandScope.Selection, "escape", "filterFocused"),
+        new("selection.clear", "Clear Selection", CommandScope.Selection, "escape", "!filterFocused"),
+        new("tab.new", "New Tab", CommandScope.Anywhere, "ctrl+t"),
     ];
 
     [TestMethod]

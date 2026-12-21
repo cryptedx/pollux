@@ -3,6 +3,7 @@ using Pollux.App.Interop;
 using Pollux.App.Services;
 using Pollux.App.ViewModels;
 using Pollux.Core.Archives;
+using Pollux.Core.Commands;
 using Pollux.Core.Files;
 using Pollux.Core.Navigation;
 using Windows.ApplicationModel.DataTransfer;
@@ -10,8 +11,8 @@ using Windows.ApplicationModel.DataTransfer;
 namespace Pollux.App.Views;
 
 /// <summary>
-/// Locations beyond folders in the window (ADR 0010): the This PC and Network sidebar rows, copying items out of zips
-/// and shell folders, and Properties, Open with, the Windows menu and previews for items that have no file of their own.
+/// Locations beyond folders in the window (ADR 0010): the This PC and Network sidebar rows, and carrying out what
+/// <see cref="ItemVerbs"/> plans for copying out, Open with, Properties and previews of items that have no file of their own.
 /// </summary>
 internal sealed partial class MainWindow
 {
@@ -34,46 +35,67 @@ internal sealed partial class MainWindow
         }
     }
 
-    public void CopyOut(IReadOnlyList<string> sources, string targetDirectory) => _ = CopyOutAsync(sources, targetDirectory);
+    public void CopyOut(IReadOnlyList<string> sources, string targetDirectory) => _ = CopyOutAsync(ItemVerbs.Copy(sources), sources, targetDirectory);
 
     public bool ConfirmExtractLimit(ExtractLimitBreach breach) => AskExtractLimitAsync(breach).GetAwaiter().GetResult();
 
     /// <summary>Extracts zip entries, or copies shell items with Windows' own dialog, into a folder; no undo, like an extraction.</summary>
-    private async Task CopyOutAsync(IReadOnlyList<string> sources, string targetDirectory)
+    private async Task CopyOutAsync(CopyPlan plan, IReadOnlyList<string> sources, string targetDirectory)
     {
         if (sources.Count == 0) return;
-        var zip = Locations.Classify(sources[0]) == LocationKind.Zip;
-        if (zip) ShowToast("Extracting…", 60);
-        var error = await VirtualLocations.CopyOutAsync(Hwnd, sources, targetDirectory, ConfirmExtractLimit);
+        if (plan is CopyPlan.Refuse refused)
+        {
+            ShowToast(refused.Text);
+            return;
+        }
+
+        if (plan is CopyPlan.Extract) ShowToast("Extracting…", 60);
+        var error = await VirtualLocations.CopyOutAsync(Hwnd, plan, sources, targetDirectory, ConfirmExtractLimit);
         if (_closed) return;
-        ShowToast(error ?? $"{(zip ? "Extracted" : "Copied")} {sources.Count} item(s) to {WinPath.Name(targetDirectory)}", error is null ? 3 : 6);
+        ShowToast(error ?? plan.Done(sources.Count, WinPath.Name(targetDirectory)), error is null ? 3 : 6);
         foreach (var p in _panes)
         {
             if (string.Equals(p.Folder, WinPath.Normalize(targetDirectory), StringComparison.OrdinalIgnoreCase)) p.Refresh();
         }
     }
 
+    /// <summary>Ctrl+C and F5 (<see cref="ItemVerbs.Copy"/>): files on disk go the usual way, entries of a zip and shell items are copied out.</summary>
+    private void CopyOrCopyOut(PaneView pane, bool toOther)
+    {
+        switch (ItemVerbs.Copy(pane.SelectedPaths))
+        {
+            case CopyPlan.Files when toOther:
+                TransferToOther(move: false);
+                break;
+            case CopyPlan.Files:
+                _ = SetClipboardAsync(move: false);
+                break;
+            case CopyPlan.Refuse refused:
+                ShowToast(refused.Text);
+                break;
+            case var plan when toOther:
+                CopyOutToOther(pane, plan);
+                break;
+            case var plan:
+                _ = CopyOutToClipboardAsync(pane, plan);
+                break;
+        }
+    }
+
     /// <summary>F5 from a zip or a shell folder: extracted or copied into the other Pane's folder.</summary>
-    private void CopyOutToOther(PaneView pane)
+    private void CopyOutToOther(PaneView pane, CopyPlan plan)
     {
         var paths = pane.SelectedPaths;
-        if (paths.Count == 0) return;
-        if (Other.Folder is not { } target)
-        {
-            ShowToast(_dual ? "Other pane shows no folder" : "Dual pane is off (Ctrl+<)");
-            return;
-        }
-
-        CopyOut(paths, target);
+        if (paths.Count > 0 && OtherPaneFolder() is { } target) _ = CopyOutAsync(plan, paths, target);
     }
 
     /// <summary>Ctrl+C on items without a file of their own: copied to the temp folder first, so any app can paste them.</summary>
-    private async Task CopyOutToClipboardAsync(PaneView pane)
+    private async Task CopyOutToClipboardAsync(PaneView pane, CopyPlan plan)
     {
         var paths = pane.SelectedPaths;
         if (paths.Count == 0) return;
         ShowToast("Preparing copy…", 60);
-        var copies = await VirtualLocations.MaterializeAsync(Hwnd, paths, ConfirmExtractLimit);
+        var copies = await VirtualLocations.MaterializeAsync(Hwnd, plan, paths, ConfirmExtractLimit);
         if (_closed) return;
         if (copies.Count == 0)
         {
@@ -89,98 +111,69 @@ internal sealed partial class MainWindow
         ShowToast($"Copied {paths.Count} item(s)");
     }
 
-    /// <summary>Open with: a file in a zip is extracted first; a shell item without a file cannot be handed to another app.</summary>
+    /// <summary>Open with (<see cref="ItemVerbs.OpenWith"/>): a file in a zip is extracted first.</summary>
     private async Task OpenWithAsync(PaneView pane)
     {
         var sel = pane.SelectedItems;
-        if (sel.Count != 1 || sel[0].IsDirectory) return;
-        var path = sel[0].Path;
-        if (!pane.IsCopyOutOnly([path]))
+        if (sel.Count != 1) return;
+        switch (ItemVerbs.OpenWith(sel[0].Entry))
         {
-            Shell.OpenWith(path);
-            return;
-        }
+            case OpenWithPlan.Choose choose:
+                Shell.OpenWith(choose.Path);
+                break;
+            case OpenWithPlan.ExtractAndChoose extract:
+                try
+                {
+                    Shell.OpenWith(await Task.Run(() => VirtualLocations.Reader.Zips.ExtractForOpen(extract.EntryLocation, VirtualLocations.TempFolder, ConfirmExtractLimit)));
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ExtractLimitExceededException)
+                {
+                    ShowToast(ex.Message, 6);
+                }
 
-        if (pane.Tab.Kind != LocationKind.Zip)
-        {
-            ShowToast(LocationCommands.Unavailable);
-            return;
-        }
-
-        try
-        {
-            Shell.OpenWith(await Task.Run(() => VirtualLocations.Reader.Zips.ExtractForOpen(path, VirtualLocations.TempFolder, ConfirmExtractLimit)));
-        }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ExtractLimitExceededException)
-        {
-            ShowToast(ex.Message, 6);
+                break;
+            case OpenWithPlan.Refuse { Text: { } text }:
+                ShowToast(text);
+                break;
         }
     }
 
-    /// <summary>Properties of the selection or the shown location: the shell's own sheet for shell items, the archive's for a zip.</summary>
+    /// <summary>Properties of the selection or the shown location (<see cref="ItemVerbs.Properties"/>).</summary>
     private void ShowProperties(PaneView pane)
     {
-        var path = pane.SelectedPaths.FirstOrDefault() ?? pane.Folder ?? pane.Tab.Location;
-        if (Locations.IsShell(path))
+        switch (ItemVerbs.Properties(pane.SelectedPaths, pane.Tab.Location))
         {
-            _ = InvokeShellVerbAsync(path, "properties");
-            return;
+            case PropertiesPlan.Sheet sheet:
+                Shell.ShowProperties(Hwnd, sheet.Path);
+                break;
+            case PropertiesPlan.ShellVerb verb:
+                _ = InvokeShellVerbAsync(verb.ParsingName, "properties");
+                break;
+            case PropertiesPlan.Refuse { Text: { } text }:
+                ShowToast(text);
+                break;
         }
-
-        if (ZipFolder.TryParse(path, out var archive, out var inner) && Locations.Classify(path) == LocationKind.Zip)
-        {
-            if (inner.Length > 0 && pane.SelectedPaths.Count > 0)
-            {
-                ShowToast("Properties of items inside a zip are not available");
-                return;
-            }
-
-            path = archive;
-        }
-
-        if (path == WinPath.Home || path == WinPath.RecycleBin) return;
-        Shell.ShowProperties(Hwnd, path);
     }
 
-    private async Task InvokeShellVerbAsync(string location, string verb)
+    private async Task InvokeShellVerbAsync(string parsingName, string verb)
     {
-        if (!await ShellNamespace.InvokeVerbAsync(Hwnd, Locations.ParsingName(location), verb) && !_closed) ShowToast(LocationCommands.Unavailable);
-    }
-
-    /// <summary>The full Windows menu for items of a shell folder or a server (by parsing name); none inside a zip.</summary>
-    private void ShowVirtualShellMenu(PaneView pane)
-    {
-        if (pane.Tab.Kind == LocationKind.Zip)
-        {
-            ShowToast(LocationCommands.Unavailable);
-            return;
-        }
-
-        var paths = pane.SelectedPaths;
-        if (paths.Count == 0) paths = [pane.Tab.Location];
-        Native.GetCursorPos(out var pt);
-        var extended = KeyInput.IsDown(Windows.System.VirtualKey.Shift);
-        if (ShellNamespace.ShowContextMenu(Hwnd, paths, pt.X, pt.Y, extended)) pane.Refresh();
+        if (!await ShellNamespace.InvokeVerbAsync(Hwnd, parsingName, verb) && !_closed) ShowToast(CommandGate.Unavailable);
     }
 
     /// <summary>
-    /// What a preview shows for an item of the active Pane: the item itself, a file in a zip extracted to the temp folder,
-    /// or null for items without a file (shell items, a server's shares) and folders or large files inside a zip.
+    /// What a preview shows for an item (<see cref="ItemVerbs.Preview"/>): the item itself, a file in a zip extracted to the
+    /// temp folder, or null when there is nothing to read (shell items, servers and shares, folders and large files in a zip).
     /// </summary>
-    private static async Task<FileEntry?> PreviewableAsync(PaneView pane, FileItem item)
+    private static async Task<FileEntry?> PreviewableAsync(FileEntry entry)
     {
-        var entry = item.Entry;
-        switch (pane.Tab.Kind)
+        switch (ItemVerbs.Preview(entry))
         {
-            case LocationKind.Server:
-                return null;
-            case LocationKind.Shell:
-                return pane.IsCopyOutOnly([entry.FullPath]) ? null : entry;
-            case LocationKind.Zip:
-                if (entry.IsDirectory || entry.Size > MaxZipPreviewBytes) return null;
+            case PreviewPlan.Show:
+                return entry;
+            case PreviewPlan.ExtractAndShow extract:
                 try
                 {
-                    var path = await Task.Run(() => VirtualLocations.Reader.Zips.ExtractForOpen(entry.FullPath, VirtualLocations.TempFolder));
+                    var path = await Task.Run(() => VirtualLocations.Reader.Zips.ExtractForOpen(extract.EntryLocation, VirtualLocations.TempFolder));
                     return entry with { FullPath = path };
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ExtractLimitExceededException)
@@ -189,16 +182,14 @@ internal sealed partial class MainWindow
                 }
 
             default:
-                return entry;
+                return null;
         }
     }
 
-    private const long MaxZipPreviewBytes = 64L * 1024 * 1024;
-
     /// <summary>Shows <paramref name="item"/> in a preview, extracting it first when it lies in a zip; not when <paramref name="stillWanted"/> says the user moved on.</summary>
-    private async Task ShowPreviewAsync(PreviewController preview, PaneView pane, FileItem item, Func<bool> stillWanted)
+    private async Task ShowPreviewAsync(PreviewController preview, FileItem item, Func<bool> stillWanted)
     {
-        var entry = pane.Tab.Kind == LocationKind.Folder || pane.Tab.IsRecycleBin ? item.Entry : await PreviewableAsync(pane, item);
+        var entry = await PreviewableAsync(item.Entry);
         if (_closed || !stillWanted()) return;
         if (entry is null) preview.ShowUnavailable(item.Entry, "No preview for this item");
         else preview.Show(entry);

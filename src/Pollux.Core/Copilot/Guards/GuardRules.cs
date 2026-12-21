@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using Pollux.Core.Navigation;
+using Pollux.Core.Origins;
 using Pollux.Core.Settings;
 
 namespace Pollux.Core.Copilot.Guards;
@@ -12,8 +13,8 @@ namespace Pollux.Core.Copilot.Guards;
 /// junctions and symbolic links (paths are judged by where they really point); null: the real file system.
 /// </param>
 /// <param name="clock">Times the look for protected files below a searched folder (<see cref="MaxFolderCheckTime"/>); null: the system clock.</param>
-/// <param name="places">Mapped network drives and cloud-sync roots (reading from them taints the Chat); null: the real machine.</param>
-public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFolderFiles? folders = null, TimeProvider? clock = null, IRemotePlaces? places = null)
+/// <param name="origin">Where a file comes from (reading from an Untrusted Place or a network location taints the Chat); null: the real machine.</param>
+public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFolderFiles? folders = null, TimeProvider? clock = null, Origin? origin = null)
 {
     /// <summary>The reason given when a shell command cannot be judged from its text (fail closed: the user is asked).</summary>
     public const string CannotAnalyse = "Guard Rules cannot analyse this command";
@@ -48,7 +49,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     private readonly GuardRuleSettings _extensions = extensions ?? new();
     private readonly IFolderFiles _folders = folders ?? FileSystemFolderFiles.Instance;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
-    private readonly IRemotePlaces _places = places ?? SystemRemotePlaces.Instance;
+    private readonly Origin _origin = origin ?? Origin.System;
     private readonly ProtectedPaths _protected = new(extensions?.ProtectedPaths);
     private readonly UntrustedSources _untrusted = new(extensions?.UntrustedPaths);
 
@@ -236,8 +237,8 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     }
 
     /// <summary>
-    /// Whether the tool call brings untrusted content into the Chat (spec "Tainted Chat"): reading from an untrusted place
-    /// (Downloads, Inbox, Temp, archives, <c>copilot.guardRules.untrustedPaths</c>), fetching a URL, or a shell command that
+    /// Whether the tool call brings untrusted content into the Chat (spec "Tainted Chat"): reading from an Untrusted Place,
+    /// a network location, an archive or <c>copilot.guardRules.untrustedPaths</c>, fetching a URL, or a shell command that
     /// names such a place or reaches the network. Returns the reason, or null. Writes alone do not taint.
     /// </summary>
     public string? Taint(ToolRequest request, GuardContext context)
@@ -303,22 +304,16 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             : UntrustedPlace(GuardPaths.Resolve(real, context), context);
     }
 
-    /// <summary>The untrusted place <paramref name="path"/> (resolved, absolute) lies in, as a reason; null when none.</summary>
+    /// <summary>
+    /// The Untrusted Place or network location <paramref name="path"/> (resolved, absolute) lies in, or the archive or
+    /// <c>copilot.guardRules.untrustedPaths</c> entry that covers it, as a reason; null when none. Only where the file
+    /// lies counts, not its Mark-of-the-Web.
+    /// </summary>
     private string? UntrustedPlace(string path, GuardContext context)
     {
-        if (WinPath.IsUnc(path))
+        if (_origin.Place(path) is { Kind: not OriginKind.Local } place)
         {
-            return $"Read from an untrusted place (network location {path})";
-        }
-
-        if (_places.IsNetworkDrive(path))
-        {
-            return $"Read from an untrusted place (network drive {path[..2]})";
-        }
-
-        if (_places.SyncRoots().FirstOrDefault(root => WinPath.IsSameOrUnder(path, root)) is { } synced)
-        {
-            return $"Read from an untrusted place (cloud-synced folder {synced})";
+            return $"Read from an untrusted place ({place.Where})";
         }
 
         return _untrusted.Match(path, context) is { } pattern ? $"Read from an untrusted place ({pattern})" : null;
@@ -510,6 +505,11 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
                 return true;
             }
 
+            if (c.Redirects.Any(r => !IsNullDevice(r.Target) && HasUnknownVariable(r.Target, context)))
+            {
+                return true;
+            }
+
             if (RunsInlineCode(c))
             {
                 return true;
@@ -674,7 +674,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             yield return folder;
         }
 
-        if (!any)
+        if (!any || c.HasEscapedRedirect)
         {
             yield return ".";
         }
@@ -726,23 +726,19 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     /// <summary>Paths a shell command may change: arguments of file-changing commands and redirection targets.</summary>
     private static IEnumerable<string> WriteTargets(SimpleCommand c)
     {
-        var args = c.Arguments;
-        for (var i = 0; i < args.Count; i++)
+        foreach (var redirect in c.Redirects)
         {
-            var a = args[i];
-            var redirect = a.TrimStart('0', '1', '2', '*');
-            if (redirect.StartsWith('>'))
+            if (redirect.Writes && !IsNullDevice(redirect.Target))
             {
-                var target = redirect.TrimStart('>');
-                if (target.Length == 0 && i + 1 < args.Count)
-                {
-                    target = args[++i];
-                }
+                yield return redirect.Target;
+            }
+        }
 
-                if (!target.StartsWith('&') && !IsNullDevice(target))
-                {
-                    yield return target;
-                }
+        foreach (var word in c.Arguments.Prepend(c.RawName))
+        {
+            if (QuotedRedirectTarget(word) is { } quoted)
+            {
+                yield return quoted;
             }
         }
 
@@ -763,6 +759,23 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
                 yield return a;
             }
         }
+    }
+
+    /// <summary>
+    /// The target of a redirect inside a quoted word (<c>sh "echo hi&gt;C:\x.txt"</c>): the parser keeps quoted text as it is,
+    /// but a program may run it. Null when the word holds no redirect; over-inclusive like <see cref="PathArguments"/>, a
+    /// false hit only asks.
+    /// </summary>
+    private static string? QuotedRedirectTarget(string argument)
+    {
+        var at = argument.IndexOf('>', StringComparison.Ordinal);
+        if (at < 0)
+        {
+            return null;
+        }
+
+        var target = argument[at..].TrimStart('>');
+        return target.Length == 0 || target.StartsWith('&') || IsNullDevice(target) ? null : target;
     }
 
     /// <summary>
@@ -861,7 +874,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     /// </summary>
     private static IEnumerable<string> PathArguments(SimpleCommand c)
     {
-        foreach (var arg in c.Arguments)
+        foreach (var arg in c.Arguments.Concat(c.Redirects.Select(r => r.Target)))
         {
             var a = arg.TrimStart('0', '1', '2', '*', '<', '>', '&');
             if (a.StartsWith('-'))

@@ -1,4 +1,5 @@
 using Pollux.Core.Copilot.Guards;
+using Pollux.Core.Origins;
 using Pollux.Core.Settings;
 
 namespace Pollux.Copilot.Chat;
@@ -13,7 +14,7 @@ public sealed record CliRule(string Kind, string Argument);
 /// <param name="settings">Extensions from <c>copilot.guardRules</c>; null uses the defaults only.</param>
 /// <param name="workingFolder">The Chat's Working Folder now (it can change while the Chat is open); null or empty: none, every write asks.</param>
 /// <param name="tainted">Whether the Chat is Tainted now (ticket 13); null: never.</param>
-/// <param name="environment">Resolves %VARS%, USERPROFILE etc.; null uses the process environment.</param>
+/// <param name="environment">Resolves %VARS%, USERPROFILE etc. in paths and in the Untrusted Places built from them (~\Downloads, %TEMP%); null uses the process environment.</param>
 /// <param name="markTainted">Makes the Chat Tainted, with the reason; called when a tool call that reads untrusted content goes ahead.</param>
 /// <param name="folders">Lists the files below a searched folder (protected files there make the search ask); null: the real file system.</param>
 public sealed class ChatGuard(
@@ -24,7 +25,7 @@ public sealed class ChatGuard(
     Action<string>? markTainted = null,
     IFolderFiles? folders = null)
 {
-    private readonly GuardRules _rules = new(settings, folders);
+    private readonly GuardRules _rules = new(settings, folders, origin: new Origin(new WindowsMachine(environment)));
     private readonly GuardRuleSettings _settings = settings ?? new();
     private readonly Func<string, string?> _environment = environment ?? Environment.GetEnvironmentVariable;
 

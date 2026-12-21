@@ -1,6 +1,8 @@
 // Snap Board: marks up a Snap on a canvas. The host (SnapBoard.cs) serves the image at https://pollux.snap/image
 // and receives the result as base64 PNG. Every mark lives in image pixels. The content canvas holds the cropped Snap with
 // its marks; the view canvas on screen is that content inside the optional backdrop, exactly what is exported.
+// The pixel and geometry rules (pixelate, blur area, ruler edges, picker, step numbers) live in snap-core.js. After
+// changing either file run node --test tests/web/*.test.js: it tests snap-core.js alone and this page on a fake DOM.
 'use strict';
 
 const host = window.chrome && window.chrome.webview;
@@ -119,27 +121,11 @@ function setWidth(i) { state.width = i; savePrefs(); refreshRail(); restyleLabel
 const stroke = () => WIDTHS[state.width] * state.scale;
 const fontSize = w => [16, 22, 32][w] * state.scale;
 
+const { normRect, constrain, isLight } = SnapCore;
+
 /** The area of the image that is exported: the last crop, or the whole image. */
 function cropArea() {
-  for (let i = state.marks.length - 1; i >= 0; i--) if (state.marks[i].kind === 'crop') return state.marks[i].rect;
-  return { x: 0, y: 0, w: state.image ? state.image.naturalWidth : 1, h: state.image ? state.image.naturalHeight : 1 };
-}
-
-function normRect(a, b) {
-  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x), h: Math.abs(b.y - a.y) };
-}
-
-/** Shift: lines snap to 45°, boxes become squares and circles. */
-function constrain(kind, a, b, shift) {
-  if (!shift) return b;
-  const dx = b.x - a.x, dy = b.y - a.y;
-  if (kind === 'line' || kind === 'arrow') {
-    const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
-    const len = Math.hypot(dx, dy);
-    return { x: a.x + Math.cos(angle) * len, y: a.y + Math.sin(angle) * len };
-  }
-  const side = Math.max(Math.abs(dx), Math.abs(dy));
-  return { x: a.x + Math.sign(dx || 1) * side, y: a.y + Math.sign(dy || 1) * side };
+  return SnapCore.cropArea(state.marks, state.image ? state.image.naturalWidth : 1, state.image ? state.image.naturalHeight : 1);
 }
 
 /** Pointer position in image pixels. */
@@ -217,11 +203,6 @@ function drawMark(m) {
   ctx.restore();
 }
 
-function isLight(hex) {
-  const v = parseInt(hex.slice(1), 16);
-  return ((v >> 16) & 255) * 0.299 + ((v >> 8) & 255) * 0.587 + (v & 255) * 0.114 > 160;
-}
-
 const scratch = document.createElement('canvas');
 const scratchCtx = scratch.getContext('2d');
 
@@ -230,46 +211,25 @@ const scratchCtx = scratch.getContext('2d');
  * only the obscured result; nothing of the original survives under it.
  */
 function obscure(m) {
-  const crop = cropArea();
-  const r = normRect(m.a, m.b);
-  // Canvas pixels of the box (the canvas is translated by the crop's origin).
-  const x = Math.max(0, Math.floor(r.x - crop.x)), y = Math.max(0, Math.floor(r.y - crop.y));
-  const w = Math.min(canvas.width, Math.ceil(r.x + r.w - crop.x)) - x, h = Math.min(canvas.height, Math.ceil(r.y + r.h - crop.y)) - y;
-  if (w < 1 || h < 1) return;
+  const box = SnapCore.obscureBox(normRect(m.a, m.b), cropArea(), canvas.width, canvas.height);
+  if (!box) return;
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  ctx.beginPath(); ctx.rect(box.x, box.y, box.w, box.h); ctx.clip();
   if (m.kind === 'pixelate') {
     // Each block becomes the true average of its pixels (canvas downscaling samples only a few of them).
-    const block = Math.max(4, Math.round(10 * state.scale));
-    const img = ctx.getImageData(x, y, w, h);
-    const d = img.data;
-    for (let by = 0; by < h; by += block) {
-      for (let bx = 0; bx < w; bx += block) {
-        const bw = Math.min(block, w - bx), bh = Math.min(block, h - by);
-        let r = 0, g = 0, b = 0;
-        for (let yy = by; yy < by + bh; yy++) for (let xx = bx; xx < bx + bw; xx++) {
-          const i = (yy * w + xx) * 4; r += d[i]; g += d[i + 1]; b += d[i + 2];
-        }
-        const n = bw * bh; r = Math.round(r / n); g = Math.round(g / n); b = Math.round(b / n);
-        for (let yy = by; yy < by + bh; yy++) for (let xx = bx; xx < bx + bw; xx++) {
-          const i = (yy * w + xx) * 4; d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255;
-        }
-      }
-    }
-    ctx.putImageData(img, x, y);
+    const img = ctx.getImageData(box.x, box.y, box.w, box.h);
+    SnapCore.pixelate(img, SnapCore.pixelBlock(state.scale));
+    ctx.putImageData(img, box.x, box.y);
   } else {
-    const radius = Math.max(4, Math.round(8 * state.scale));
-    const pad = radius * 3;
-    const px = Math.max(0, x - pad), py = Math.max(0, y - pad);
-    const pw = Math.min(canvas.width, x + w + pad) - px, ph = Math.min(canvas.height, y + h + pad) - py;
-    scratch.width = pw; scratch.height = ph;
+    const area = SnapCore.blurArea(box, state.scale, canvas.width, canvas.height);
+    scratch.width = area.w; scratch.height = area.h;
     scratchCtx.filter = 'none';
-    scratchCtx.drawImage(canvas, px, py, pw, ph, 0, 0, pw, ph);
-    ctx.filter = `blur(${radius}px)`;
+    scratchCtx.drawImage(canvas, area.x, area.y, area.w, area.h, 0, 0, area.w, area.h);
+    ctx.filter = `blur(${area.radius}px)`;
     // Twice: one pass leaves large text readable.
-    ctx.drawImage(scratch, px, py);
-    ctx.drawImage(scratch, px, py);
+    ctx.drawImage(scratch, area.x, area.y);
+    ctx.drawImage(scratch, area.x, area.y);
     ctx.filter = 'none';
   }
   ctx.restore();
@@ -289,53 +249,9 @@ function basePixels() {
   return state.pixels;
 }
 
-function pixelDiff(d, w, x1, y1, x2, y2) {
-  const i = (y1 * w + x1) * 4, j = (y2 * w + x2) * 4;
-  return Math.abs(d[i] - d[j]) + Math.abs(d[i + 1] - d[j + 1]) + Math.abs(d[i + 2] - d[j + 2]);
-}
-
-/**
- * The nearest colour edge to <c>v</c> along one axis (a pixel boundary where neighbours differ clearly), searched
- * <c>reach</c> pixels both ways on row/column <c>at</c>; <c>v</c> itself when there is none.
- */
-function snapToEdge(v, at, horizontal, reach) {
-  const px = basePixels();
-  if (!px) return v;
-  const w = px.width, h = px.height, d = px.data;
-  const max = horizontal ? w : h, line = Math.round(at);
-  if (line < 0 || line >= (horizontal ? h : w)) return v;
-  const start = Math.round(v);
-  for (let k = 0; k <= reach; k++) {
-    for (const b of [start - k, start + k]) { // boundary b lies between pixel b-1 and pixel b
-      if (b <= 0 || b >= max) continue;
-      const diff = horizontal ? pixelDiff(d, w, b - 1, line, b, line) : pixelDiff(d, w, line, b - 1, line, b);
-      if (diff > 60) return b;
-    }
-  }
-  return v;
-}
-
-/** A ruler from a to b: straight along the dragged axis, ends on colour edges (Alt: free and unsnapped). */
+/** A ruler from a to b: straight along the dragged axis, ends on the Snap's colour edges (Alt: free and unsnapped). */
 function rulerEnds(a, b, free) {
-  if (free) return { a, b };
-  const horizontal = Math.abs(b.x - a.x) >= Math.abs(b.y - a.y);
-  const reach = Math.round(12 * state.scale);
-  if (horizontal) {
-    const y = a.y;
-    return { a: { x: snapToEdge(a.x, y, true, reach), y }, b: { x: snapToEdge(b.x, y, true, reach), y } };
-  }
-  const x = a.x;
-  return { a: { x, y: snapToEdge(a.y, x, false, reach) }, b: { x, y: snapToEdge(b.y, x, false, reach) } };
-}
-
-/** "240 px", plus the size at 100 % when the Snap came from a scaled monitor ("240 px · 160 at 100 %"). */
-function rulerLabel(m) {
-  const dx = Math.abs(Math.round(m.b.x - m.a.x)), dy = Math.abs(Math.round(m.b.y - m.a.y));
-  const len = dx && dy ? Math.round(Math.hypot(dx, dy)) : dx + dy;
-  let text = `${len} px`;
-  if (dx && dy) text += ` (${dx} × ${dy})`;
-  if (state.scale !== 1) text += ` · ${Math.round(len / state.scale)} at 100 %`;
-  return text;
+  return SnapCore.rulerEnds(basePixels(), a, b, free, state.scale);
 }
 
 function drawRuler(m) {
@@ -349,14 +265,15 @@ function drawRuler(m) {
   ctx.moveTo(m.a.x - nx, m.a.y - ny); ctx.lineTo(m.a.x + nx, m.a.y + ny);
   ctx.moveTo(m.b.x - nx, m.b.y - ny); ctx.lineTo(m.b.x + nx, m.b.y + ny);
   ctx.stroke();
-  const text = rulerLabel(m);
+  const text = SnapCore.rulerLabel(m, state.scale);
   const size = 11 * state.scale;
   ctx.font = `600 ${size}px 'Cascadia Mono',Consolas,monospace`;
   const tw = ctx.measureText(text).width, pad = 4 * state.scale;
   const mx = (m.a.x + m.b.x) / 2, my = (m.a.y + m.b.y) / 2;
-  const lx = mx - tw / 2 - pad, ly = my + tick + 2 * state.scale;
+  const w = tw + pad * 2, h = size + pad * 2, gap = Math.abs(tick) + 2 * state.scale;
+  const { x: lx, y: ly } = SnapCore.rulerLabelBox(mx, my + gap, my - gap, w, h, cropArea());
   ctx.fillStyle = 'rgba(0,0,0,0.75)';
-  ctx.beginPath(); ctx.roundRect(lx, ly, tw + pad * 2, size + pad * 2, 3 * state.scale); ctx.fill();
+  ctx.beginPath(); ctx.roundRect(lx, ly, w, h, 3 * state.scale); ctx.fill();
   ctx.fillStyle = '#ffffff';
   ctx.textBaseline = 'top';
   ctx.fillText(text, lx + pad, ly + pad);
@@ -522,7 +439,7 @@ view.addEventListener('pointerdown', e => {
     return;
   }
   if (state.tool === 'step') {
-    const n = state.marks.filter(m => m.kind === 'step').length + 1;
+    const n = SnapCore.nextStep(state.marks);
     add({ kind: 'step', color: state.color, size: [11, 14, 18][state.width] * state.scale, a: p, n });
     return;
   }
@@ -584,11 +501,7 @@ window.addEventListener('resize', () => { layout(); status(); });
 
 /** The Snap's own colour at an image point (the marks are left out), as "#RRGGBB"; "" outside the image. */
 function colorAt(p) {
-  const px = basePixels();
-  const x = Math.floor(p.x), y = Math.floor(p.y);
-  if (!px || x < 0 || y < 0 || x >= px.width || y >= px.height) return '';
-  const i = (y * px.width + x) * 4, d = px.data;
-  return '#' + [d[i], d[i + 1], d[i + 2]].map(v => v.toString(16).padStart(2, '0')).join('').toUpperCase();
+  return SnapCore.colorAt(basePixels(), p);
 }
 
 // ---------------- text ----------------

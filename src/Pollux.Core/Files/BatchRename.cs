@@ -110,14 +110,31 @@ public sealed class RenamePlan
 
 public static class BatchRename
 {
-    private static readonly System.Buffers.SearchValues<char> InvalidChars = System.Buffers.SearchValues.Create("<>:\"/\\|?*");
-
-    private static readonly HashSet<string> Reserved = new(StringComparer.OrdinalIgnoreCase)
+    /// <summary>
+    /// Best-effort rollback of <paramref name="done"/>: calls <paramref name="reverse"/> for each step, newest first, and keeps
+    /// going when one fails with an <see cref="IOException"/> or <see cref="UnauthorizedAccessException"/>. Returns the steps
+    /// that could not be reversed (in their original order), so the caller can still offer them for undo; empty when complete.
+    /// </summary>
+    public static IReadOnlyList<RenameStep> RollBack(IReadOnlyList<RenameStep> done, Action<RenameStep> reverse)
     {
-        "CON", "PRN", "AUX", "NUL",
-        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    };
+        ArgumentNullException.ThrowIfNull(done);
+        ArgumentNullException.ThrowIfNull(reverse);
+        var stuck = new List<RenameStep>();
+        for (var i = done.Count - 1; i >= 0; i--)
+        {
+            try
+            {
+                reverse(done[i]);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                stuck.Add(done[i]);
+            }
+        }
+
+        stuck.Reverse();
+        return stuck;
+    }
 
     /// <summary>
     /// Builds the preview for <paramref name="sources"/> (in the order that drives {n}). <paramref name="exists"/> says whether a
@@ -205,36 +222,7 @@ public static class BatchRename
         new([.. sources.Select(s => new RenamePreviewItem(s.Name, s.Name, null))], error);
 
     /// <summary>Returns a reason when <paramref name="name"/> cannot be a Windows file name, else null.</summary>
-    public static string? Validate(string name)
-    {
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return "Name is empty";
-        }
-
-        if (name.AsSpan().ContainsAny(InvalidChars) || name.Any(char.IsControl))
-        {
-            return "Name contains invalid characters";
-        }
-
-        if (name.EndsWith('.') || name.EndsWith(' '))
-        {
-            return "Name ends with a dot or space";
-        }
-
-        if (name.Length > 255)
-        {
-            return "Name is too long";
-        }
-
-        var dot = name.IndexOf('.');
-        if (Reserved.Contains(dot < 0 ? name : name[..dot]))
-        {
-            return "Name is reserved by Windows";
-        }
-
-        return null;
-    }
+    public static string? Validate(string name) => Navigation.WinPath.ValidateFileName(name);
 
     private static string Transform(RenameSource source, int index, BatchRenameOptions options, Regex? regex, IReadOnlyList<TemplatePart> template)
     {

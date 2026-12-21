@@ -184,7 +184,17 @@ public static class PathCompletion
         }
 
         var resolved = WinPath.Resolve(d, currentIsReal ? current : @"\", getEnvironmentVariable);
-        return IsListable(resolved) ? resolved : null;
+        if (!IsListable(resolved)) return null;
+
+        // Listing a UNC path makes Windows authenticate to its host, so text typed or pasted (from a mail, say) only
+        // completes on the server the Tab is already on; anything else needs an explicit Enter (ADR 0010, S-05/S-06).
+        if (WinPath.IsUnc(resolved) && (Locations.ServerOfPath(resolved) is not { } server
+            || !string.Equals(server, Locations.ServerOfPath(current), StringComparison.OrdinalIgnoreCase)))
+        {
+            return null;
+        }
+
+        return resolved;
     }
 
     /// <summary>A drive path or a UNC path that includes the share.</summary>

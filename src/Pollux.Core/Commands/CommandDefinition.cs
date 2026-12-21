@@ -1,7 +1,20 @@
 namespace Pollux.Core.Commands;
 
-/// <summary>A named action. <paramref name="When"/> is a context key, optionally negated with "!".</summary>
-public sealed record CommandDefinition(string Id, string Title, string? DefaultKey = null, string? When = null, bool ShowInPalette = true);
+/// <summary>
+/// A named action. <paramref name="Scope"/> says in which locations it runs (<see cref="CommandGate"/>).
+/// <paramref name="When"/> is a context key, optionally negated with "!". <paramref name="InRecycleBin"/> is the command
+/// that runs instead while the Recycle Bin is shown; <paramref name="RunsOnSearchResults"/> false refuses it while a
+/// Folder Search shows its results (they come from many folders).
+/// </summary>
+public sealed record CommandDefinition(
+    string Id,
+    string Title,
+    CommandScope Scope,
+    string? DefaultKey = null,
+    string? When = null,
+    bool ShowInPalette = true,
+    string? InRecycleBin = null,
+    bool RunsOnSearchResults = true);
 
 public sealed record KeybindingEntry(string Key, string Command, string? When = null);
 

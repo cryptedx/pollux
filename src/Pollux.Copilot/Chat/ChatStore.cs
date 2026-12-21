@@ -1,5 +1,5 @@
-using System.Text.Json;
 using System.Text.Json.Serialization;
+using Pollux.Core;
 using Pollux.Core.Settings;
 
 namespace Pollux.Copilot.Chat;
@@ -36,7 +36,7 @@ public sealed class ChatRecord
     public string? TaintedBy { get; set; }
 }
 
-/// <summary>The list of Chats, global (not per Workspace), kept in <c>chats.json</c> in <c>%LocalAppData%\Pollux\copilot</c>. Broken files read as empty.</summary>
+/// <summary>The list of Chats, global (not per Workspace), kept in <c>chats.json</c> in <c>%LocalAppData%\Pollux\copilot</c>. A broken file is moved aside as <c>chats.json.broken</c>; a file that cannot be read right now blocks saving.</summary>
 public sealed class ChatStore(string directory)
 {
     private readonly Lock _gate = new();
@@ -78,28 +78,14 @@ public sealed class ChatStore(string directory)
 
     private List<ChatRecord> Load()
     {
-        if (_chats is not null) return _chats;
-        try
-        {
-            _chats = File.Exists(FilePath)
-                ? JsonSerializer.Deserialize(File.ReadAllText(FilePath), ChatStoreJson.Default.ChatFile)?.Chats ?? []
-                : [];
-        }
-        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
-        {
-            _chats = [];
-        }
-
+        // A file that could not be read is not cached: the next call reads it again, and Write stays locked until then.
+        if (_chats is not null && !JsonFile.LoadFailed(FilePath)) return _chats;
+        _chats = JsonFile.Load(FilePath, ChatStoreJson.Default.ChatFile).Chats;
         return _chats;
     }
 
-    private void Write(List<ChatRecord> chats)
-    {
-        Directory.CreateDirectory(directory);
-        var temp = FilePath + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new ChatFile { Chats = chats }, ChatStoreJson.Default.ChatFile));
-        File.Move(temp, FilePath, overwrite: true);
-    }
+    private void Write(List<ChatRecord> chats) =>
+        JsonFile.Save(FilePath, new ChatFile { Chats = chats }, ChatStoreJson.Default.ChatFile);
 }
 
 internal sealed class ChatFile

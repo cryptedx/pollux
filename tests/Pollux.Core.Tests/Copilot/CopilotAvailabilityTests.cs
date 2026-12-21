@@ -45,16 +45,6 @@ public sealed class CopilotAvailabilityTests
     }
 
     [TestMethod]
-    [DataRow("statusBar.copilotQuota", false, false)]
-    [DataRow("statusBar.copilotQuota", true, true)]
-    [DataRow("statusBar.cpu", false, true)]
-    [DataRow("copilot.enabled", false, true)]
-    public void TheQuotaSettingIsShownOnlyWhileCopilotIsAvailable(string key, bool available, bool shown)
-    {
-        Assert.AreEqual(shown, CopilotAvailability.ShowsSetting(key, available));
-    }
-
-    [TestMethod]
     public void TheSelfTestIsRefusedInTheAdminInstance()
     {
         Assert.IsTrue(CopilotAvailability.AllowsSelfTest(adminInstance: false, ciRun: false));

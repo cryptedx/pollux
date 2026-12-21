@@ -243,7 +243,9 @@ internal sealed partial class SnapBoard : Window
             }
 
             e.Data.RequestedOperation = DataPackageOperation.Copy;
-            e.Data.SetStorageItems([await StorageFile.GetFileFromPathAsync(path)]);
+            // A List, not [file]: the compiler's read-only list for that has no WinRT wrapper under Native AOT, so
+            // SetStorageItems threw (InvalidCastException) and the drag carried no file.
+            e.Data.SetStorageItems(new List<IStorageItem> { await StorageFile.GetFileFromPathAsync(path) });
         }
         catch (TimeoutException)
         {
