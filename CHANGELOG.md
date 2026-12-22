@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.1 — 2026-12-21
+
+### Security
+
+- **Copilot Guard Rules** also judge commands a shell gets as input (`bash <<< "…"`, `echo … | bash`) or through `powershell "…"`, `eval`, `xargs` and `wsl -d`. A shell or interpreter without a script or visible code asks, and so does `xargs`.
+
 ## 1.8.0 — 2026-12-21
 
 ### Added

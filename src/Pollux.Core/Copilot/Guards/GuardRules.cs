@@ -88,7 +88,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     /// <summary>Interpreters and their switches that run code given inline (python -c, node -e, ...).</summary>
     private static readonly Dictionary<string, string[]> InlineCode = new(StringComparer.Ordinal)
     {
-        ["python"] = ["-c"], ["python3"] = ["-c"], ["py"] = ["-c"], ["pythonw"] = ["-c"],
+        ["python"] = ["-c"], ["py"] = ["-c"], ["pythonw"] = ["-c"],
         ["node"] = ["-e", "-p", "--eval", "--print"], ["deno"] = ["eval"], ["bun"] = ["-e", "--eval"],
         ["ruby"] = ["-e"], ["php"] = ["-r"], ["lua"] = ["-e"], ["osascript"] = ["-e"],
     };
@@ -619,10 +619,32 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         return false;
     }
 
+    [GeneratedRegex("^-[bBdEiIOPqRsSuvx]*c")]
+    private static partial Regex PythonCode();
+
+    [GeneratedRegex("^-(p?e|p)")]
+    private static partial Regex NodeCode();
+
+    [GeneratedRegex("^-[acdlnpsSvwW]*e")]
+    private static partial Regex RubyCode();
+
     private static bool RunsInlineCode(SimpleCommand c)
     {
         var args = c.Arguments;
-        if (InlineCode.TryGetValue(c.Name, out var switches) && args.Any(a => switches.Contains(a, StringComparer.Ordinal)))
+        if (InlineCode.TryGetValue(NestedCode.InterpreterName(c.Name), out var switches) && args.Any(a => switches.Contains(a, StringComparer.Ordinal)))
+        {
+            return true;
+        }
+
+        // Clusters and glued code: python -uc "…", node -pe "…", ruby -ne "…"
+        var cluster = NestedCode.InterpreterName(c.Name) switch
+        {
+            "python" or "pythonw" or "py" => PythonCode(),
+            "node" or "bun" => NodeCode(),
+            "ruby" => RubyCode(),
+            _ => null,
+        };
+        if (cluster is not null && args.TakeWhile(a => a.StartsWith('-')).Any(cluster.IsMatch))
         {
             return true;
         }

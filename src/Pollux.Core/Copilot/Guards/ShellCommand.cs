@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace Pollux.Core.Copilot.Guards;
 
@@ -18,8 +19,11 @@ public sealed record SimpleCommand(string Name, IReadOnlyList<string> Arguments,
         Arguments.Any(a => a.Equals(argument, StringComparison.OrdinalIgnoreCase));
 }
 
-/// <summary>A redirect to or from a file. <see cref="Writes"/> is false for <c>&lt;</c>.</summary>
-public sealed record ShellRedirect(string Target, bool Writes);
+/// <summary>A redirect to or from a file; for <c>&lt;&lt;&lt;</c> the target is the input text itself, for <c>&lt;&lt;</c> the end mark.</summary>
+public sealed record ShellRedirect(string Target, string Operator)
+{
+    public bool Writes => Operator.Contains('>', StringComparison.Ordinal);
+}
 
 /// <summary>
 /// A statement: what runs between sequential separators (<c>;</c>, newline, <c>&amp;&amp;</c>, <c>||</c>, <c>&amp;</c>).
@@ -30,10 +34,9 @@ public sealed record ShellStatement(string Text, IReadOnlyList<SimpleCommand> Co
 
 /// <summary>
 /// Shell-agnostic, conservative parsing of PowerShell, cmd and POSIX command lines. It does not execute or fully
-/// understand any shell; it splits chained commands, resolves common aliases and unwraps nested shells
-/// (<c>cmd /c</c>, <c>powershell -Command</c>, <c>-EncodedCommand</c>, <c>bash -c</c>, <c>Invoke-Expression "…"</c>).
+/// understand any shell; it splits chained commands, resolves common aliases and unwraps nested shells (<see cref="NestedCode"/>).
 /// </summary>
-public static class ShellParser
+public static partial class ShellParser
 {
     private const int MaxDepth = 4;
 
@@ -54,11 +57,8 @@ public static class ShellParser
     private static readonly HashSet<string> Prefixes = new(StringComparer.OrdinalIgnoreCase)
     {
         "env", "nohup", "time", "command", "exec", "call", "builtin", "nice",
-    };
-
-    private static readonly HashSet<string> NestedShells = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "dash", "ksh", "fish", "wsl",
+        // Shell keywords a command follows: if …; then sudo ls; fi
+        "if", "then", "elif", "else", "while", "until", "do", "!",
     };
 
     /// <summary>Splits a command line into statements, unwrapping nested shells into further statements.</summary>
@@ -67,7 +67,7 @@ public static class ShellParser
     /// <summary>
     /// Splits a command line into statements, unwrapping nested shells into further statements.
     /// <paramref name="incomplete"/> is true when something could not be unwrapped: nesting deeper than the parser
-    /// follows, an encoded command that does not decode, or a quote shells read differently. The statements then do not show everything that would run.
+    /// follows, code or arguments the command line does not show, or a quote shells read differently. The statements then do not show everything that would run.
     /// </summary>
     public static IReadOnlyList<ShellStatement> Parse(string commandLine, out bool incomplete)
     {
@@ -78,19 +78,23 @@ public static class ShellParser
     }
 
     /// <summary>
-    /// <c>&gt;|</c> and <c>&amp;&gt;</c> mean different things: a redirect in POSIX shells, but in cmd a pipe after an escaped
-    /// <c>^&gt;</c> and a separator before a redirect. The shell is not known, so both readings are judged.
+    /// The shell is not known, so what shells read differently is judged in every reading. <c>&gt;|</c> and <c>&amp;&gt;</c>
+    /// are a redirect in POSIX shells, but in cmd a pipe after an escaped <c>^&gt;</c> and a separator before a redirect.
+    /// A <c>\</c> or <c>^</c> at the end of a line continues it in one shell and is plain text in another.
     /// </summary>
     private static void ParseReadings(string commandLine, List<ShellStatement> result, int depth, ref bool incomplete)
     {
         incomplete |= HasDoubtfulQuote(commandLine);
-        Parse(commandLine, result, depth, ref incomplete);
         var redirects = commandLine.Replace(">|", ">", StringComparison.Ordinal).Replace("&>", ">", StringComparison.Ordinal);
-        if (redirects.Length != commandLine.Length)
+        string[] readings = [commandLine, redirects, LineContinuation().Replace(commandLine, ""), LineContinuation().Replace(redirects, "")];
+        foreach (var reading in readings.Distinct(StringComparer.Ordinal))
         {
-            Parse(redirects, result, depth, ref incomplete);
+            Parse(reading, result, depth, ref incomplete);
         }
     }
+
+    [GeneratedRegex(@"[\\^]\r?\n")]
+    private static partial Regex LineContinuation();
 
     /// <summary>
     /// A quote that never closes, or an apostrophe inside a word (<c>don't</c>): plain text in cmd, a quote elsewhere, so
@@ -133,12 +137,14 @@ public static class ShellParser
                     continue;
                 }
 
+                var nested = NestedCode.Of(command, commands.LastOrDefault());
+                incomplete |= nested.Incomplete;
                 commands.Add(command);
-                if (Nested(command, ref incomplete) is { Length: > 0 } nested)
+                foreach (var code in nested.Code.Where(c => c.Length > 0))
                 {
                     if (depth < MaxDepth)
                     {
-                        ParseReadings(nested, result, depth + 1, ref incomplete);
+                        ParseReadings(code, result, depth + 1, ref incomplete);
                     }
                     else
                     {
@@ -153,117 +159,6 @@ public static class ShellParser
             }
         }
     }
-
-    /// <summary>The command line run by a nested shell or expression evaluator, if any.</summary>
-    private static string? Nested(SimpleCommand command, ref bool incomplete)
-    {
-        var args = command.Arguments;
-        if (command.Name == "invoke-expression")
-        {
-            return string.Join(' ', args.Where(a => !a.StartsWith('-')));
-        }
-
-        if (command.Name == "start-process")
-        {
-            return StartedCommand(args);
-        }
-
-        if (!NestedShells.Contains(command.Name))
-        {
-            return null;
-        }
-
-        if (command.Name == "wsl")
-        {
-            var start = args.ToList().FindIndex(a => a is "-e" or "--exec" or "--");
-            return string.Join(' ', start >= 0 ? args.Skip(start + 1) : args.SkipWhile(a => a.StartsWith('-')));
-        }
-
-        for (var i = 0; i < args.Count; i++)
-        {
-            var a = args[i];
-            if (command.Name == "cmd" && (a.Equals("/c", StringComparison.OrdinalIgnoreCase) || a.Equals("/k", StringComparison.OrdinalIgnoreCase)))
-            {
-                return string.Join(' ', args.Skip(i + 1));
-            }
-
-            if (command.Name is "powershell" or "pwsh")
-            {
-                if (IsParameter(a, "-encodedcommand", 2) || a.Equals("-ec", StringComparison.OrdinalIgnoreCase))
-                {
-                    var decoded = i + 1 < args.Count ? DecodePowerShell(args[i + 1]) : null;
-                    incomplete |= decoded is null;
-                    return decoded;
-                }
-
-                if (IsParameter(a, "-command", 2) || a == "-c")
-                {
-                    return string.Join(' ', args.Skip(i + 1));
-                }
-
-                continue;
-            }
-
-            if (a == "-c" || (a.StartsWith('-') && !a.StartsWith("--", StringComparison.Ordinal) && a.Contains('c', StringComparison.Ordinal) && a.Length <= 4))
-            {
-                return string.Join(' ', args.Skip(i + 1));
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>The program and arguments of <c>Start-Process</c> / cmd's <c>start</c>.</summary>
-    private static string StartedCommand(IReadOnlyList<string> args)
-    {
-        var parts = new List<string>();
-        for (var i = 0; i < args.Count; i++)
-        {
-            var a = args[i];
-            if (a.Length == 0 || IsCmdSwitch(a))
-            {
-                continue;
-            }
-
-            if (!a.StartsWith('-'))
-            {
-                parts.Add(a);
-                continue;
-            }
-
-            if (a.Contains(':', StringComparison.Ordinal) || i + 1 >= args.Count)
-            {
-                continue;
-            }
-
-            if (IsParameter(a, "-filepath", 2) || IsParameter(a, "-argumentlist", 2))
-            {
-                parts.Add(args[++i]);
-            }
-            else if (IsParameter(a, "-verb", 2) || IsParameter(a, "-windowstyle", 3) || IsParameter(a, "-workingdirectory", 3)
-                || IsParameter(a, "-credential", 2) || a.StartsWith("-RedirectStandard", StringComparison.OrdinalIgnoreCase))
-            {
-                i++;
-            }
-        }
-
-        return string.Join(' ', parts);
-    }
-
-    private static string? DecodePowerShell(string base64)
-    {
-        try
-        {
-            return Encoding.Unicode.GetString(Convert.FromBase64String(base64));
-        }
-        catch (FormatException)
-        {
-            return null;
-        }
-    }
-
-    private static bool IsCmdSwitch(string a) =>
-        a.Length <= 9 && a.StartsWith('/') && a.Skip(1).All(char.IsLetter);
 
     /// <summary>True when <paramref name="arg"/> is a (possibly abbreviated) PowerShell parameter name, e.g. -Rec for -Recurse.</summary>
     public static bool IsParameter(string arg, string fullName, int minLength)
@@ -294,9 +189,19 @@ public static class ShellParser
             return redirects.Count > 0 ? new SimpleCommand("", [], "") { Redirects = redirects, HasEscapedRedirect = escaped } : null;
         }
 
+        if (CmdWithSwitch().Match(tokens[i]) is { Success: true } cmd)
+        {
+            tokens[i] = cmd.Groups[1].Value; // cmd needs no space before its switches: cmd/c dir
+            tokens.Insert(i + 1, cmd.Groups[2].Value);
+        }
+
         var raw = tokens[i];
         return new SimpleCommand(Canonical(raw), tokens.Skip(i + 1).ToList(), raw) { Redirects = redirects, HasEscapedRedirect = escaped };
     }
+
+    /// <summary>cmd with glued one-letter switches, or with glued code that has a blank; <c>cmd/server/run</c> is a path.</summary>
+    [GeneratedRegex(@"^((?:.*[\\/])?cmd(?:\.exe)?)((?:/[a-z])+|(?:/[a-z])*/[ckr].*\s.*)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex CmdWithSwitch();
 
     private static bool IsAssignment(string token)
     {
@@ -495,7 +400,7 @@ public static class ShellParser
             var joinsStreams = ampersand && target.All(ch => char.IsDigit(ch) || ch == '-'); // 2>&1, 2>&-
             if (target.Length > 0 && !joinsStreams)
             {
-                redirects.Add(new ShellRedirect(target, op.Contains('>', StringComparison.Ordinal)));
+                redirects.Add(new ShellRedirect(target, op));
             }
         }
 
