@@ -165,7 +165,7 @@ public sealed class PathPatterns
 }
 
 /// <summary>Windows-style wildcards (* and ? within one name) without regular expressions.</summary>
-public static class Glob
+public static partial class Glob
 {
     /// <summary>True when <paramref name="text"/> contains a wildcard (*, ? or a [set]).</summary>
     public static bool HasWildcard(string text) => text.AsSpan().IndexOfAny('*', '?', '[') >= 0;
@@ -173,11 +173,13 @@ public static class Glob
     /// <summary>Replaces every [set] by ?, the one character it stands for.</summary>
     public static string SimplifySets(string name)
     {
-        var open = name.IndexOf('[', StringComparison.Ordinal);
-        if (open < 0) return name;
-        var close = name.IndexOf(']', open + 1);
-        return close < 0 ? name : name[..open] + "?" + SimplifySets(name[(close + 1)..]);
+        var end = name.LastIndexOf(']') + 1; // nothing after it can close a set
+        return Set().Replace(name[..end], "?") + name[end..];
     }
+
+    /// <summary>A set; a ] right after its start belongs to it, and so do <c>[:alpha:]</c>, <c>[.e.]</c> and <c>[=e=]</c>.</summary>
+    [GeneratedRegex(@"\[[!^]?\]?(\[:\w*:\]|\[\.[^\]]{1,20}\.\]|\[=.=\]|[^\]])*\]")]
+    private static partial Regex Set();
 
     /// <summary>
     /// Whether some name matches both <paramref name="a"/> and <paramref name="b"/> (either may have * and ?; case-insensitive).

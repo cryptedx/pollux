@@ -19,6 +19,9 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     /// <summary>The reason given when a shell command cannot be judged from its text (fail closed: the user is asked).</summary>
     public const string CannotAnalyse = "Guard Rules cannot analyse this command";
 
+    /// <summary>The reason given when a write may change git's settings or hooks, which name programs git starts.</summary>
+    public const string WritesGitFolder = "Writes into git's own folder (.git)";
+
     /// <summary>The reason given when the folder of a recursive search has too many entries to look for protected files in time (fail closed).</summary>
     public const string FolderTooLarge = "Folder too large to check for protected files";
 
@@ -68,10 +71,10 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
 
     private static readonly string[] WebClientMarkers = ["Net.WebClient", "DownloadString", "DownloadFile", "DownloadData", "Net.Http.HttpClient"];
 
-    private static readonly HashSet<string> Interpreters = new(StringComparer.Ordinal)
+    /// <summary>What runs a download besides the shells and interpreters of <see cref="NestedCode"/>.</summary>
+    private static readonly HashSet<string> OtherRunners = new(StringComparer.Ordinal)
     {
-        "invoke-expression", "sh", "bash", "zsh", "dash", "ksh", "fish", "powershell", "pwsh", "cmd",
-        "python", "python3", "py", "node", "perl", "ruby", "php", "msiexec", "source", ".",
+        "invoke-expression", "powershell", "pwsh", "cmd", "msiexec", "source", ".",
     };
 
     private static readonly HashSet<string> DirectoryChangers = new(StringComparer.Ordinal)
@@ -103,6 +106,13 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         "set-content", "add-content", "clear-content", "out-file", "tee", "tee-object", "export-csv", "export-clixml",
         "cp", "copy", "mv", "move", "mkdir", "touch", "xcopy", "robocopy", "expand-archive", "compress-archive",
         "tar", "unzip", "ln", "mklink", "new-symlink", "attrib", "icacls", "chmod", "chown", "truncate", "dd",
+    };
+
+    /// <summary>Commands of POSIX shells that read or copy files. Everywhere else <c>.\env</c> is the usual Windows path.</summary>
+    private static readonly HashSet<string> PosixReaders = new(StringComparer.Ordinal)
+    {
+        "cat", "tac", "nl", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "sed", "awk", "cut", "sort", "strings", "xxd", "od", "hexdump",
+        "base64", "source", ".", "cp", "mv", "ln", "dd", "tee", "tar", "zip", "scp", "rsync", "openssl",
     };
 
     /// <summary>
@@ -160,11 +170,17 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
                     foreach (var token in SecretCandidates(c))
                     {
                         CheckSecret(token, context, findings);
+                        CheckSpellings(token, PosixReaders.Contains(c.Name), context, findings);
                     }
 
                     foreach (var target in WriteTargets(c))
                     {
                         CheckWorkingFolder(target, context, findings);
+                    }
+
+                    foreach (var target in GitFolderTargets(c))
+                    {
+                        CheckGitFolder(target, context, findings, links: LinkCommands.Contains(c.Name));
                     }
 
                     foreach (var folder in RecursiveReadFolders(c))
@@ -173,14 +189,25 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
                     }
                 }
 
+                CheckExpansions(statement.Text, context, findings);
                 foreach (var value in AssignedValues(statement))
                 {
                     CheckSecret(value, context, findings);
+                    CheckSpellings(value, false, context, findings);
+                }
+
+                if (BuildsGitFolderName().IsMatch(statement.Text))
+                {
+                    findings.Ask(WritesGitFolder);
                 }
 
                 foreach (var target in PipedWriteTargets(statement))
                 {
                     CheckWorkingFolder(target, context, findings);
+                    if (!PipesText(statement))
+                    {
+                        CheckGitFolder(target, context, findings);
+                    }
                 }
             }
 
@@ -208,6 +235,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             if (request.Kind == ToolKind.Write)
             {
                 CheckWorkingFolder(path, context, findings);
+                CheckGitFolder(path, context, findings);
             }
 
             if (request.Recursive)
@@ -366,6 +394,51 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         }
     }
 
+    /// <summary>A protected secret written so that only some shells read it (SECURITY.md S-36).</summary>
+    /// <param name="word">The word, without quotes.</param>
+    /// <param name="posix">bash may read it, so <c>.\env</c> may be <c>.env</c>.</param>
+    /// <param name="context">The Chat's context.</param>
+    /// <param name="findings">Where the result goes.</param>
+    private void CheckSpellings(string word, bool posix, GuardContext context, Findings findings)
+    {
+        if (PathSpellings.Of(word).Select(s => ProtectedBy(s, context)).FirstOrDefault(p => p is not null) is { } pattern)
+        {
+            findings.Deny($"Protected secret ({pattern})");
+        }
+        else if (posix && PathSpellings.InBash(word) is { } inBash && ProtectedBy(inBash, context) is { } maybe)
+        {
+            findings.Ask($"May name a protected secret ({maybe})");
+        }
+    }
+
+    private void CheckExpansions(string text, GuardContext context, Findings findings)
+    {
+        if (PathSpellings.Expanded(text) is not { } words)
+        {
+            findings.Ask(CannotAnalyse);
+            return;
+        }
+
+        foreach (var word in words)
+        {
+            if (ProtectedBy(word, context) is { } pattern)
+            {
+                findings.Deny($"Protected secret ({pattern})");
+            }
+        }
+    }
+
+    /// <summary>The pattern protecting <paramref name="path"/> as written or where its links point, or null.</summary>
+    private string? ProtectedBy(string path, GuardContext context)
+    {
+        if (LocalPath(path) is not { } local || GuardPaths.Resolve(local, context) is var resolved && GuardPaths.IsDevicePath(resolved))
+        {
+            return null;
+        }
+
+        return _protected.Match(resolved, context) ?? (WinPath.IsUnc(resolved) || _folders.Canonical(resolved) is not { } real ? null : _protected.Match(real, context));
+    }
+
     /// <summary>The Working Folder with its links resolved (itself when that fails: paths are then compared as written).</summary>
     private string RealWorkingFolder(GuardContext context) => _folders.Canonical(context.WorkingFolder) ?? context.WorkingFolder;
 
@@ -468,11 +541,11 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     /// <summary>
     /// Fail closed: the command's effect cannot be read from its text. A directory change followed by other commands
     /// (relative paths then mean something else), variables, sub-expressions or unknown %VARS% as arguments, backtick
-    /// escapes, a variable run as a command, inline interpreter code, in-place editors and git -C.
+    /// escapes, a variable run as a command, inline interpreter code, in-place editors and git working elsewhere (<c>-C</c>).
     /// </summary>
     private static bool IsUnanalysable(string command, IReadOnlyList<ShellStatement> statements, GuardContext context)
     {
-        if (command.Contains("$(", StringComparison.Ordinal) || command.Contains('`', StringComparison.Ordinal) || command.Contains("<(", StringComparison.Ordinal))
+        if (PathSpellings.HasEscapedText(command) || command.Contains("$(", StringComparison.Ordinal) || command.Contains('`', StringComparison.Ordinal) || command.Contains("<(", StringComparison.Ordinal))
         {
             return true;
         }
@@ -608,6 +681,11 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             }
 
             var name = expanded[(start + 1)..end];
+            if (CutVariable().IsMatch(name))
+            {
+                return true;
+            }
+
             if (name.Length > 0 && (char.IsLetter(name[0]) || name[0] == '_') && name.All(ch => char.IsLetterOrDigit(ch) || ch is '_' or '(' or ')') && context.Environment(name) is null)
             {
                 return true;
@@ -618,6 +696,10 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
 
         return false;
     }
+
+    /// <summary>cmd cuts or replaces text in a variable: <c>%OS:~0,2%</c>, <c>%OS:a=b%</c>.</summary>
+    [GeneratedRegex(@"^\w+:(~|[^=]+=)")]
+    private static partial Regex CutVariable();
 
     [GeneratedRegex("^-[bBdEiIOPqRsSuvx]*c")]
     private static partial Regex PythonCode();
@@ -655,7 +737,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             "perl" => args.Any(a => a.Length > 1 && a[0] == '-' && a[1] != '-' && a.Skip(1).TakeWhile(char.IsLetter).Any(ch => ch is 'e' or 'E' or 'i')),
             "sed" or "gsed" => args.Any(a => a.StartsWith("--in-place", StringComparison.Ordinal) || (a.Length > 1 && a[0] == '-' && a[1] != '-' && a.Skip(1).TakeWhile(char.IsLetter).Contains('i'))),
             "awk" or "gawk" => args.Any(a => a == "-i" || a.StartsWith("--include", StringComparison.Ordinal)),
-            "git" => args.TakeWhile(a => a.StartsWith('-')).Any(a => a == "-C" || a.StartsWith("--git-dir", StringComparison.Ordinal) || a.StartsWith("--work-tree", StringComparison.Ordinal)),
+            "git" => GitOptions.Redirected(args),
             _ => false,
         };
     }
@@ -764,7 +846,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             }
         }
 
-        if (AlwaysAskRules.GitConfigFile(c) is { } configFile)
+        if ((c.Name == "git" ? GitOptions.ConfigFile(c.Arguments) : null) is { } configFile)
         {
             yield return configFile;
         }
@@ -850,6 +932,10 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             if (a.Length > 2 && a[0] == '-' && a[1] != '-' && char.IsLetter(a[1]))
             {
                 yield return a[2..];
+            }
+            else if (a.Length > 1 && a[0] == '$' && (char.IsAsciiDigit(a[1]) || a[1] is '.' or '/' or '~' or '\\' or '@' or '*' or '!'))
+            {
+                yield return a; // cat $'.env', but not $item.Key
             }
         }
     }
@@ -957,7 +1043,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         }
 
         var substitutedCommand = statement.Text.StartsWith("$(", StringComparison.Ordinal) || statement.Text.StartsWith('`');
-        return substitutedCommand || (statement.Connected && statement.Commands.Any(c => Interpreters.Contains(c.Name)));
+        return substitutedCommand || (statement.Connected && statement.Commands.Any(c => OtherRunners.Contains(c.Name) || NestedCode.IsInterpreter(c.Name)));
     }
 
     private static bool IsDownloader(SimpleCommand c) =>

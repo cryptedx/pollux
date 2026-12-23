@@ -49,16 +49,23 @@ public static partial class ShellParser
         // Expression / process
         ["iex"] = "invoke-expression", ["saps"] = "start-process", ["start"] = "start-process",
         // Items
-        ["ni"] = "new-item", ["si"] = "set-item", ["sp"] = "set-itemproperty", ["rp"] = "remove-itemproperty",
+        ["ac"] = "add-content", ["clc"] = "clear-content", ["ni"] = "new-item", ["si"] = "set-item", ["sp"] = "set-itemproperty", ["rp"] = "remove-itemproperty",
         ["cpi"] = "copy-item", ["copy"] = "copy", ["cp"] = "cp", ["mi"] = "move-item", ["move"] = "move", ["mv"] = "mv",
         ["ren"] = "rename-item", ["rni"] = "rename-item", ["md"] = "mkdir",
     };
 
     private static readonly HashSet<string> Prefixes = new(StringComparer.OrdinalIgnoreCase)
     {
-        "env", "nohup", "time", "command", "exec", "call", "builtin", "nice",
+        "env", "nohup", "time", "command", "exec", "call", "builtin", "nice", "timeout", "setsid", "stdbuf",
         // Shell keywords a command follows: if …; then sudo ls; fi
         "if", "then", "elif", "else", "while", "until", "do", "!",
+    };
+
+    /// <summary>Prefixes that take options of their own, with those whose value is the next word (<c>nice -n 5 sudo ls</c>).</summary>
+    private static readonly Dictionary<string, string[]> PrefixOptions = new(StringComparer.Ordinal)
+    {
+        ["env"] = ["-u", "--unset", "-C", "--chdir"], ["nice"] = ["-n", "--adjustment"], ["timeout"] = ["-s", "--signal", "-k", "--kill-after"],
+        ["exec"] = ["-a"], ["time"] = ["-f", "--format", "-o", "--output"], ["stdbuf"] = ["-i", "-o", "-e", "--input", "--output", "--error"], ["setsid"] = [],
     };
 
     /// <summary>Splits a command line into statements, unwrapping nested shells into further statements.</summary>
@@ -67,7 +74,7 @@ public static partial class ShellParser
     /// <summary>
     /// Splits a command line into statements, unwrapping nested shells into further statements.
     /// <paramref name="incomplete"/> is true when something could not be unwrapped: nesting deeper than the parser
-    /// follows, code or arguments the command line does not show, or a quote shells read differently. The statements then do not show everything that would run.
+    /// follows, code or arguments the command line does not show, a variable that names a program, or a quote shells read differently. The statements then do not show everything that would run.
     /// </summary>
     public static IReadOnlyList<ShellStatement> Parse(string commandLine, out bool incomplete)
     {
@@ -131,13 +138,21 @@ public static partial class ShellParser
             var commands = new List<SimpleCommand>();
             foreach (var part in SplitCommands(statementText, ref connected))
             {
+                var (assigned, skipped, words) = SkipPrefixes(Split(part).Words);
+                incomplete |= ProgramVariables.AreSet(assigned, words);
+                var previous = commands.LastOrDefault();
+                if (skipped.Any(w => w.IndexOfAny(['$', '%', '/', '\\']) >= 0))
+                {
+                    commands.Add(new SimpleCommand("", skipped, "")); // a path or variable before the command is judged like any argument
+                }
+
                 var command = ToCommand(part);
                 if (command is null)
                 {
                     continue;
                 }
 
-                var nested = NestedCode.Of(command, commands.LastOrDefault());
+                var nested = NestedCode.Of(command, previous);
                 incomplete |= nested.Incomplete;
                 commands.Add(command);
                 foreach (var code in nested.Code.Where(c => c.Length > 0))
@@ -171,16 +186,11 @@ public static partial class ShellParser
     private static SimpleCommand? ToCommand(string text)
     {
         var (tokens, redirects, escaped) = Split(text);
-        var i = 0;
-        while (i < tokens.Count && (tokens[i].Length == 0 || IsAssignment(tokens[i]) || Prefixes.Contains(tokens[i])))
-        {
-            i++;
-        }
-
-        if (i >= tokens.Count)
+        var (_, _, words) = SkipPrefixes(tokens);
+        if (words.Count == 0)
         {
             // A bare "env" (with only assignments) lists the environment: it is a command of its own.
-            if (tokens.Any(t => t.Equals("env", StringComparison.OrdinalIgnoreCase)))
+            if (tokens.Any(t => Canonical(t) == "env"))
             {
                 return new SimpleCommand("env", [], "env") { Redirects = redirects, HasEscapedRedirect = escaped };
             }
@@ -189,30 +199,91 @@ public static partial class ShellParser
             return redirects.Count > 0 ? new SimpleCommand("", [], "") { Redirects = redirects, HasEscapedRedirect = escaped } : null;
         }
 
-        if (CmdWithSwitch().Match(tokens[i]) is { Success: true } cmd)
+        if (CmdWithSwitch().Match(words[0]) is { Success: true } cmd)
         {
-            tokens[i] = cmd.Groups[1].Value; // cmd needs no space before its switches: cmd/c dir
-            tokens.Insert(i + 1, cmd.Groups[2].Value);
+            words[0] = cmd.Groups[1].Value; // cmd needs no space before its switches: cmd/c dir
+            words.Insert(1, cmd.Groups[2].Value);
         }
 
-        var raw = tokens[i];
-        return new SimpleCommand(Canonical(raw), tokens.Skip(i + 1).ToList(), raw) { Redirects = redirects, HasEscapedRedirect = escaped };
+        var raw = words[0];
+        return new SimpleCommand(Canonical(raw), words.Skip(1).ToList(), raw) { Redirects = redirects, HasEscapedRedirect = escaped };
     }
 
     /// <summary>cmd with glued one-letter switches, or with glued code that has a blank; <c>cmd/server/run</c> is a path.</summary>
     [GeneratedRegex(@"^((?:.*[\\/])?cmd(?:\.exe)?)((?:/[a-z])+|(?:/[a-z])*/[ckr].*\s.*)$", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
     private static partial Regex CmdWithSwitch();
 
-    private static bool IsAssignment(string token)
+    /// <summary>
+    /// The variables set before the command, the skipped words that only start it (<c>/usr/bin/env -i</c>, <c>timeout 5</c>),
+    /// and the words from the command on.
+    /// </summary>
+    private static (List<string> Assigned, List<string> Skipped, List<string> Words) SkipPrefixes(IEnumerable<string> tokens)
     {
-        var eq = token.IndexOf('=', StringComparison.Ordinal);
-        return eq > 0 && !token.StartsWith('-') && !token.StartsWith('$') && token[..eq].All(c => char.IsLetterOrDigit(c) || c == '_');
+        var words = tokens.ToList();
+        var assigned = new List<string>();
+        var skipped = new List<string>();
+        var i = 0;
+        while (i < words.Count)
+        {
+            if (IsAssignment(words[i]))
+            {
+                assigned.Add(words[i++]);
+                continue;
+            }
+
+            var name = Canonical(words[i]);
+            if (words[i].Length > 0 && !Prefixes.Contains(name))
+            {
+                break;
+            }
+
+            skipped.Add(words[i++]);
+            if (!PrefixOptions.TryGetValue(name, out var withValue))
+            {
+                continue;
+            }
+
+            for (; i < words.Count && words[i].StartsWith('-'); i++)
+            {
+                skipped.Add(words[i]);
+                if (name == "env" && SplitString().Match(words[i]) is { Success: true } m)
+                {
+                    // env -S "X=1 git log": the words are in one string.
+                    var glued = words[i][m.Length..];
+                    var text = glued.Length > 0 ? glued : i + 1 < words.Count ? words[i + 1] : "";
+                    words = [.. Tokenize(text), .. words.Skip(i + (glued.Length > 0 ? 1 : 2))];
+                    i = -1;
+                }
+                else if (withValue.Contains(words[i], StringComparer.Ordinal))
+                {
+                    i++;
+                    skipped.AddRange(words.Skip(i).Take(1));
+                }
+            }
+
+            if (name == "timeout")
+            {
+                skipped.AddRange(words.Skip(i++).Take(1)); // the duration
+            }
+        }
+
+        return (assigned, skipped, [.. words.Skip(i)]);
     }
+
+    /// <summary>env's <c>-S</c>, alone or after letters without a value (<c>-iS</c>), and its long form.</summary>
+    [GeneratedRegex("^(--split-string=?|-[i0v]*S)")]
+    private static partial Regex SplitString();
+
+    private static bool IsAssignment(string token) => Assignment().IsMatch(token);
+
+    /// <summary><c>X=1</c>, and bash's <c>X+=1</c> and <c>X[0]=1</c>.</summary>
+    [GeneratedRegex(@"^\w+(\[[^\]]*\])?\+?=")]
+    private static partial Regex Assignment();
 
     /// <summary>Lower-case command name without directory and executable extension, aliases resolved.</summary>
     public static string Canonical(string word)
     {
-        var w = word;
+        var w = word.TrimStart('@'); // cmd's @echo
         var slash = w.LastIndexOfAny(['\\', '/']);
         if (slash >= 0)
         {

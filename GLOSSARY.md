@@ -235,7 +235,7 @@ The folder a Chat acts in: changes inside it follow the Chat's Permission Mode, 
 _Avoid_: Workspace (that is a saved working state), cwd, root
 
 **Guard Rules**:
-Pollux's own limits on Copilot that hold in every Permission Mode: blocked commands, commands that always ask, protected secrets, writes outside the Working Folder.
+Pollux's own limits on Copilot that hold in every Permission Mode: blocked commands, commands that always ask, protected secrets, writes outside the Working Folder or into a repository's `.git` folder.
 _Avoid_: Policy (that is the organisation's), denylist, filter
 
 **Tainted Chat**:

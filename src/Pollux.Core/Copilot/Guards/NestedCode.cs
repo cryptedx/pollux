@@ -5,12 +5,13 @@ namespace Pollux.Core.Copilot.Guards;
 
 /// <summary>
 /// The code a command runs that is a command line itself: nested shells (<c>cmd /c</c>, <c>powershell -Command</c>,
-/// <c>bash -c</c>, <c>bash &lt;&lt;&lt; "…"</c>), expression evaluators and commands that start others (SECURITY.md S-33).
+/// <c>bash -c</c>, <c>bash &lt;&lt;&lt; "…"</c>), expression evaluators and commands that start others (SECURITY.md S-33),
+/// git among them (<c>git -c alias.x=!…</c>, S-34).
 /// </summary>
 /// <param name="Code">Command lines to judge like ones written out.</param>
 /// <param name="Incomplete">
-/// Code or arguments stay unseen: an encoded command that does not decode, arguments <c>xargs</c> adds, or a shell or
-/// interpreter that runs its standard input. Naming a script file (<c>bash a.sh</c>) does not count.
+/// Code or arguments stay unseen: an encoded command that does not decode, arguments <c>xargs</c> adds, a program git
+/// starts, or a shell or interpreter that runs its standard input. Naming a script file (<c>bash a.sh</c>) does not count.
 /// </param>
 internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incomplete)
 {
@@ -56,6 +57,7 @@ internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incom
             "source" or "." => args.Count > 0 && StandardInput.Contains(args[0]) ? null : None,
             "cmd" => Cmd(args),
             "wsl" => Wsl(args),
+            "git" => GitOptions.Programs(args) is { } programs ? new(programs, true) : None,
             "powershell" or "pwsh" => PowerShell(command.Name, args),
             _ when PosixShells.Contains(command.Name) => Posix(command.Name, args),
             _ when Interpreters.TryGetValue(InterpreterName(command.Name), out var values) => RunsScript(InterpreterName(command.Name), args, values) ? None : new([], true),
@@ -63,11 +65,14 @@ internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incom
         };
 
         // bash <<< sudo\ ls: the escaped blank belongs to the text, so the words after it are not arguments.
-        var cutText = (PosixShells.Contains(command.Name) || Interpreters.ContainsKey(InterpreterName(command.Name)))
+        var cutText = IsInterpreter(command.Name)
             && command.Redirects.Any(r => r.Operator == "<<<" && r.Target.EndsWith('\\'));
         nested ??= Input(command, previous);
         return cutText ? nested with { Incomplete = true } : nested;
     }
+
+    /// <summary>A POSIX shell or another interpreter, with or without a version (<c>tcsh</c>, <c>python3.12</c>, <c>deno</c>).</summary>
+    public static bool IsInterpreter(string name) => PosixShells.Contains(name) || Interpreters.ContainsKey(InterpreterName(name));
 
     /// <summary>The interpreter's name without its version: <c>python3.12</c> is <c>python</c>.</summary>
     public static string InterpreterName(string name) => VersionSuffix().Replace(name, "");

@@ -141,7 +141,7 @@ internal static partial class AlwaysAskRules
 
     /// <summary>The command reaches the network (downloads, remote shells, package installs, git fetch/push, ...).</summary>
     public static bool ReachesNetwork(SimpleCommand c) =>
-        IsNetworkCommand(c) || (c.Name == "git" && GitSubcommand(c.Arguments) is { } git && IsGitNetwork(git.Sub, git.Args));
+        IsNetworkCommand(c) || (c.Name == "git" && GitOptions.Subcommand(c.Arguments) is { } git && IsGitNetwork(git.Sub, git.Args));
 
     private static bool IsNetworkCommand(SimpleCommand c)
     {
@@ -222,7 +222,7 @@ internal static partial class AlwaysAskRules
 
     private static IEnumerable<string> GitReasons(IReadOnlyList<string> args)
     {
-        if (GitSubcommand(args) is not { } git)
+        if (GitOptions.Subcommand(args) is not { } git)
         {
             yield break;
         }
@@ -243,53 +243,25 @@ internal static partial class AlwaysAskRules
             yield return $"Reaches the network (git {sub})";
         }
 
+        if (sub.StartsWith("credential", StringComparison.Ordinal))
+        {
+            yield return $"Works with stored passwords (git {sub})";
+        }
+
+        if (sub == "maintenance" && rest.Contains("start"))
+        {
+            yield return "Changes services or scheduled tasks (git maintenance start)";
+        }
+
         if (sub == "config" && rest.Any(a => a is "--global" or "--system"))
         {
             yield return "Changes global git configuration (git config --global/--system)";
         }
     }
 
-    /// <summary>
-    /// The file <c>git config --file &lt;f&gt;</c> / <c>-f &lt;f&gt;</c> / <c>--file=&lt;f&gt;</c> works on; null for any other command.
-    /// The Guard Rules treat it as a write target (SECURITY.md S-11): the global config under another name is persistence.
-    /// </summary>
-    public static string? GitConfigFile(SimpleCommand c)
-    {
-        if (c.Name != "git" || GitSubcommand(c.Arguments) is not ("config", var rest))
-        {
-            return null;
-        }
-
-        for (var i = 0; i < rest.Count; i++)
-        {
-            if (rest[i] is "--file" or "-f" && i + 1 < rest.Count)
-            {
-                return rest[i + 1];
-            }
-
-            if (rest[i].StartsWith("--file=", StringComparison.Ordinal))
-            {
-                return rest[i]["--file=".Length..];
-            }
-        }
-
-        return null;
-    }
-
-    /// <summary>git's subcommand (lower case) and its arguments, after git's own options; null when there is none.</summary>
-    private static (string Sub, List<string> Args)? GitSubcommand(IReadOnlyList<string> args)
-    {
-        var i = 0;
-        while (i < args.Count && args[i].StartsWith('-'))
-        {
-            i += args[i] is "-C" or "-c" or "--git-dir" or "--work-tree" or "--namespace" ? 2 : 1;
-        }
-
-        return i >= args.Count ? null : (args[i].ToLowerInvariant(), args.Skip(i + 1).ToList());
-    }
-
     private static bool IsGitNetwork(string sub, List<string> rest) =>
-        GitNetwork.Contains(sub) || (sub is "remote" or "submodule" && rest.Count > 0 && rest[0] is "update" or "add");
+        GitNetwork.Contains(sub)
+        || (sub is "remote" or "submodule" && rest.SkipWhile(a => a.StartsWith('-')).FirstOrDefault() is { } verb && (verb is "update" or "add" || (sub == "remote" && verb == "show" && rest[^1] != verb && !rest.Contains("-n"))));
 
     private static bool IsDotnetNetwork(IReadOnlyList<string> args) =>
         args.Count >= 2 && ((args[0] == "nuget" && args[1] == "push") || (args[0] == "add" && args.Contains("package")) || (args[0] == "tool" && args[1] is "install" or "update"));

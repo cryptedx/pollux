@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.8.2 — 2026-12-23
+
+### Security
+
+- **Copilot Guard Rules** judge the programs a command makes git start: settings (`git -c …`, `git config`), `rebase --exec`, `submodule foreach`, `bisect run` and variables such as `GIT_PAGER`. They ask, and what is blocked stays blocked (`git -c alias.x='!sudo ls' x`). Settings known to be harmless stay allowed.
+- **Writing into a repository's `.git` folder asks**, for shell commands and file tools alike.
+- **Protected files** such as `.env` and `~/.ssh` are recognised in more spellings that bash, PowerShell or cmd understand.
+- **Blocked commands** are also seen behind `timeout`, `nice` or `/usr/bin/env`, and a download piped into another interpreter such as `python3.12` or `deno` is blocked like one piped into `sh`.
+- `git credential` and `git maintenance start` ask.
+
 ## 1.8.1 — 2026-12-21
 
 ### Security
