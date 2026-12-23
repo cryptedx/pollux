@@ -254,6 +254,16 @@ public static partial class ShellParser
                     words = [.. Tokenize(text), .. words.Skip(i + (glued.Length > 0 ? 1 : 2))];
                     i = -1;
                 }
+                else if (name == "env" && SearchPath().Match(words[i]) is { Success: true } path)
+                {
+                    if (path.Groups["path"].Length == 0)
+                    {
+                        i++;
+                        skipped.AddRange(words.Skip(i).Take(1));
+                    }
+
+                    assigned.Add($"PATH={path.Groups["path"].Value}");
+                }
                 else if (withValue.Contains(words[i], StringComparer.Ordinal))
                 {
                     i++;
@@ -269,6 +279,10 @@ public static partial class ShellParser
 
         return (assigned, skipped, [.. words.Skip(i)]);
     }
+
+    /// <summary>env's <c>-P</c>, where it looks for the command.</summary>
+    [GeneratedRegex("^-[i0v]*P(?<path>.*)")]
+    private static partial Regex SearchPath();
 
     /// <summary>env's <c>-S</c>, alone or after letters without a value (<c>-iS</c>), and its long form.</summary>
     [GeneratedRegex("^(--split-string=?|-[i0v]*S)")]

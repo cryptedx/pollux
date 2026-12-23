@@ -623,6 +623,8 @@ public sealed class GuardRulesTests
         public IEnumerable<FolderEntry> Below(string folder) =>
             folder.TrimEnd('\\').Equals(WorkingFolder, StringComparison.OrdinalIgnoreCase) ? [new FolderEntry(".env", false, false)] : [];
 
+        public bool IsRepository(string folder) => false;
+
         public string? Canonical(string path) => path;
     }
 }

@@ -88,14 +88,6 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         "del", "rd", "copy", "move", "xcopy", "robocopy", "attrib", "icacls", "mklink", "dir", "findstr", "type",
     };
 
-    /// <summary>Interpreters and their switches that run code given inline (python -c, node -e, ...).</summary>
-    private static readonly Dictionary<string, string[]> InlineCode = new(StringComparer.Ordinal)
-    {
-        ["python"] = ["-c"], ["py"] = ["-c"], ["pythonw"] = ["-c"],
-        ["node"] = ["-e", "-p", "--eval", "--print"], ["deno"] = ["eval"], ["bun"] = ["-e", "--eval"],
-        ["ruby"] = ["-e"], ["php"] = ["-r"], ["lua"] = ["-e"], ["osascript"] = ["-e"],
-    };
-
     private static readonly HashSet<string> SafeVariables = new(StringComparer.OrdinalIgnoreCase) { "$true", "$false", "$null" };
 
     private static readonly HashSet<string> AssignmentOperators = new(StringComparer.Ordinal) { "=", "+=", "-=", "*=", "/=", "%=", "++", "--", "??=" };
@@ -189,6 +181,8 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
                     }
                 }
 
+                CheckOtherWriteTargets(statement, context, findings);
+                CheckCopiedFolders(statement, context, findings);
                 CheckExpansions(statement.Text, context, findings);
                 foreach (var value in AssignedValues(statement))
                 {
@@ -283,15 +277,13 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
 
         if (request.Kind == ToolKind.Shell && request.Command is { } command)
         {
-            foreach (var c in ShellParser.Parse(command).SelectMany(s => s.Commands))
+            var statements = ShellParser.Parse(command);
+            if (statements.Select(s => UntrustedNamed(s, context)).FirstOrDefault(r => r is not null) is { } named)
             {
-                if (PathArguments(c).Select(p => Untrusted(p, context)).FirstOrDefault(r => r is not null) is { } named)
-                {
-                    return named;
-                }
+                return named;
             }
 
-            foreach (var c in ShellParser.Parse(command).SelectMany(s => s.Commands))
+            foreach (var c in statements.SelectMany(s => s.Commands))
             {
                 if (IsDownloader(c) || AlwaysAskRules.ReachesNetwork(c))
                 {
@@ -309,15 +301,55 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     }
 
     /// <summary>
+    /// Why what <paramref name="statement"/> names brings untrusted content into the Chat, or null: every path as written
+    /// and in the spellings only some shells read (SECURITY.md S-37).
+    /// </summary>
+    private string? UntrustedNamed(ShellStatement statement, GuardContext context)
+    {
+        var words = statement.Commands.SelectMany(c => PathArguments(c).Concat(GluedValues(c))).ToList();
+        if (words.Select(w => Untrusted(w, context)).FirstOrDefault(r => r is not null) is { } written)
+        {
+            return written;
+        }
+
+        if (PathSpellings.Expanded(statement.Text) is not { } expanded)
+        {
+            return "Names more paths than can be checked";
+        }
+
+        return words.Concat(statement.Commands.SelectMany(c => c.Arguments).Where(IsDollarText))
+            .SelectMany(w => PathSpellings.Of(w).Append(PathSpellings.InBash(w))).OfType<string>()
+            .Concat(expanded)
+            .Select(s => Untrusted(s, context, spelling: true)).FirstOrDefault(r => r is not null);
+    }
+
+    /// <summary>A share with a host name; the slashes of a search pattern such as <c>\/\/ TODO</c> are none.</summary>
+    [GeneratedRegex(@"^\\\\[\w.$-]+\\[^\\]")]
+    private static partial Regex Share();
+
+    /// <summary>
     /// Why reading <paramref name="path"/> brings untrusted content into the Chat, or null: judged as written and, for a
     /// local path, again where its junctions and symbolic links really point (SECURITY.md S-12), so a junction into
     /// Downloads or onto a share does not hide where the content comes from.
     /// </summary>
-    private string? Untrusted(string path, GuardContext context)
+    /// <param name="path">The path.</param>
+    /// <param name="context">The Chat's context.</param>
+    /// <param name="spelling">A reading that may be no path at all: links that cannot be resolved and odd host names do not count.</param>
+    private string? Untrusted(string path, GuardContext context, bool spelling = false)
     {
         if (LocalPath(path) is not { } local || GuardPaths.Resolve(local, context) is var resolved && GuardPaths.IsDevicePath(resolved))
         {
             return null;
+        }
+
+        if (spelling && WinPath.IsUnc(resolved) && !Share().IsMatch(resolved))
+        {
+            return null;
+        }
+
+        if (WinPath.IsUnc(resolved) && !path.Contains("..", StringComparison.Ordinal) && char.IsWhiteSpace(resolved.TrimStart('\\').FirstOrDefault(' ')))
+        {
+            return null; // no host: the search pattern \/\/ TODO
         }
 
         // A share is judged as written: resolving its links would already contact the host.
@@ -327,7 +359,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             return written;
         }
 
-        return _folders.Canonical(resolved) is not { } real ? $"Read from a place whose links cannot be resolved ({resolved})"
+        return _folders.Canonical(resolved) is not { } real ? (spelling ? null : $"Read from a place whose links cannot be resolved ({resolved})")
             : string.Equals(real, resolved, StringComparison.OrdinalIgnoreCase) ? null
             : UntrustedPlace(GuardPaths.Resolve(real, context), context);
     }
@@ -701,37 +733,15 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
     [GeneratedRegex(@"^\w+:(~|[^=]+=)")]
     private static partial Regex CutVariable();
 
-    [GeneratedRegex("^-[bBdEiIOPqRsSuvx]*c")]
-    private static partial Regex PythonCode();
-
-    [GeneratedRegex("^-(p?e|p)")]
-    private static partial Regex NodeCode();
-
-    [GeneratedRegex("^-[acdlnpsSvwW]*e")]
-    private static partial Regex RubyCode();
-
     private static bool RunsInlineCode(SimpleCommand c)
     {
         var args = c.Arguments;
-        if (InlineCode.TryGetValue(NestedCode.InterpreterName(c.Name), out var switches) && args.Any(a => switches.Contains(a, StringComparer.Ordinal)))
+        if (Interpreter.Of(c.Name) is { } interpreter && interpreter.RunsInlineCode(args))
         {
             return true;
         }
 
-        // Clusters and glued code: python -uc "…", node -pe "…", ruby -ne "…"
-        var cluster = NestedCode.InterpreterName(c.Name) switch
-        {
-            "python" or "pythonw" or "py" => PythonCode(),
-            "node" or "bun" => NodeCode(),
-            "ruby" => RubyCode(),
-            _ => null,
-        };
-        if (cluster is not null && args.TakeWhile(a => a.StartsWith('-')).Any(cluster.IsMatch))
-        {
-            return true;
-        }
-
-        return c.Name switch
+        return Interpreter.Family(c.Name) switch
         {
             // perl -e / -E code, -i in place (also in clusters like -pi -ne)
             "perl" => args.Any(a => a.Length > 1 && a[0] == '-' && a[1] != '-' && a.Skip(1).TakeWhile(char.IsLetter).Any(ch => ch is 'e' or 'E' or 'i')),
@@ -827,6 +837,58 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         }
     }
 
+    /// <summary>
+    /// Write targets that lie outside the Working Folder only in the reading of some shells: <c>.\./x</c>, <c>~name/x</c>,
+    /// <c>$'../x'</c>, <c>a,../x</c>, <c>{../x,y}</c> (SECURITY.md S-37).
+    /// </summary>
+    private void CheckOtherWriteTargets(ShellStatement statement, GuardContext context, Findings findings)
+    {
+        // C:x is what is left of C:\x without its backslashes, so it says nothing.
+        var written = statement.Commands.Select(WithoutText).SelectMany(c => WriteTargets(c).Concat(WriteCommands.Contains(c.Name) ? DollarTexts(c) : []));
+        foreach (var target in written.SelectMany(t => PathSpellings.Of(t).Append(PathSpellings.InBash(t))).OfType<string>().Where(t => !PathSpellings.DriveFolder().IsMatch(t)))
+        {
+            CheckWorkingFolder(target, context, findings);
+        }
+
+        if (statement.Commands.Any(c => WriteCommands.Contains(c.Name)) && PathSpellings.Expanded(statement.Text) is { } words)
+        {
+            foreach (var target in statement.Commands.SelectMany(c => words.SelectMany(w => WriteTargets(c with { Arguments = [w], Redirects = [] }))))
+            {
+                CheckWorkingFolder(target, context, findings);
+            }
+        }
+    }
+
+    /// <summary>Arguments such as <c>$'../x'</c>, also as the value of an option.</summary>
+    private static IEnumerable<string> DollarTexts(SimpleCommand c) =>
+        c.Arguments.Select(a => a.StartsWith('-') ? a[(a.IndexOfAny([':', '=']) + 1)..] : a).Where(IsDollarText);
+
+    /// <summary>The command without the text Set-Content, Add-Content and New-Item write.</summary>
+    private static SimpleCommand WithoutText(SimpleCommand c)
+    {
+        if (c.Name is not ("set-content" or "add-content" or "new-item"))
+        {
+            return c;
+        }
+
+        var kept = new List<string>();
+        for (var i = 0; i < c.Arguments.Count; i++)
+        {
+            var a = c.Arguments[i];
+            var afterPath = c.Name != "new-item" && i == 1 && !c.Arguments[0].StartsWith('-') && !a.StartsWith('-'); // Set-Content a.txt "text"
+            if (ShellParser.IsParameter(a, "-value", 2))
+            {
+                i += a.Contains(':', StringComparison.Ordinal) ? 0 : 1;
+            }
+            else if (!afterPath)
+            {
+                kept.Add(a);
+            }
+        }
+
+        return c with { Arguments = kept };
+    }
+
     /// <summary>Paths a shell command may change: arguments of file-changing commands and redirection targets.</summary>
     private static IEnumerable<string> WriteTargets(SimpleCommand c)
     {
@@ -856,7 +918,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             yield break;
         }
 
-        foreach (var a in PathArguments(c))
+        foreach (var a in PathArguments(c).Concat(GluedWriteTargets(c)))
         {
             if (!IsSwitch(c, a) && !a.StartsWith('>') && !IsNullDevice(a) && !AlwaysAskRules.ContainsUrl(a))
             {
@@ -897,7 +959,7 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         var lastWriter = -1;
         for (var i = 0; i < commands.Count; i++)
         {
-            if (WriteCommands.Contains(commands[i].Name))
+            if (WriteCommands.Contains(NestedCode.ProgramName(commands[i])))
             {
                 lastWriter = i;
             }
@@ -933,12 +995,59 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
             {
                 yield return a[2..];
             }
-            else if (a.Length > 1 && a[0] == '$' && (char.IsAsciiDigit(a[1]) || a[1] is '.' or '/' or '~' or '\\' or '@' or '*' or '!'))
+            else if (IsDollarText(a))
             {
-                yield return a; // cat $'.env', but not $item.Key
+                yield return a;
             }
         }
     }
+
+    /// <summary>bash text behind a <c>$</c> that is no variable name: <c>$'.env'</c>, <c>$@.env</c>, but not <c>$item.Key</c>.</summary>
+    private static bool IsDollarText(string a) =>
+        a.Length > 1 && a[0] == '$' && (char.IsAsciiDigit(a[1]) || a[1] is '.' or '/' or '~' or '\\' or '@' or '*' or '!');
+
+    /// <summary>Paths written into any short option (<c>grep -f~/x</c>) or a dd operand (<c>if=~/x</c>).</summary>
+    private static IEnumerable<string> GluedValues(SimpleCommand c)
+    {
+        foreach (var a in c.Arguments)
+        {
+            if (GluedTarget().Match(a) is { Success: true } glued)
+            {
+                yield return a[glued.Length..];
+            }
+            else if (c.Name == "dd" && a.IndexOf('=', StringComparison.Ordinal) is > 0 and var eq)
+            {
+                yield return a[(eq + 1)..];
+            }
+        }
+    }
+
+    /// <summary>The target written into the option that takes it: <c>cp -t../x</c>, <c>tar -Cout</c>, <c>unzip -d../x</c>, <c>dd of=../x</c>.</summary>
+    private static IEnumerable<string> GluedWriteTargets(SimpleCommand c)
+    {
+        var option = c.Name switch
+        {
+            "cp" or "mv" or "ln" => TargetOption(),
+            "tar" => TarOption(),
+            "unzip" => UnzipOption(),
+            "dd" => DdOutput(),
+            _ => null,
+        };
+        return option is null ? [] : c.Arguments.Select(a => option.Match(a)).Where(m => m.Success).Select(m => m.Groups["path"].Value);
+    }
+
+    /// <summary>A longer name before a colon is a PowerShell parameter (<c>-Path:a</c>).</summary>
+    [GeneratedRegex("^-(?![a-zA-Z]{4,}:)[a-zA-Z]*?t(?<path>.+)")]
+    private static partial Regex TargetOption();
+
+    [GeneratedRegex("^-[a-zA-Z]*?[Cf](?<path>.+)")]
+    private static partial Regex TarOption();
+
+    [GeneratedRegex("^-[a-zA-Z]*?d(?<path>.+)")]
+    private static partial Regex UnzipOption();
+
+    [GeneratedRegex("^of=(?<path>.+)")]
+    private static partial Regex DdOutput();
 
     /// <summary>
     /// The values inside a statement's assignments and hashtable literals (<c>$a=@{Path='~\.ssh\id_rsa'}</c>): they name
@@ -1043,11 +1152,11 @@ public sealed partial class GuardRules(GuardRuleSettings? extensions = null, IFo
         }
 
         var substitutedCommand = statement.Text.StartsWith("$(", StringComparison.Ordinal) || statement.Text.StartsWith('`');
-        return substitutedCommand || (statement.Connected && statement.Commands.Any(c => OtherRunners.Contains(c.Name) || NestedCode.IsInterpreter(c.Name)));
+        return substitutedCommand || (statement.Connected && statement.Commands.Select(NestedCode.ProgramName).Any(n => OtherRunners.Contains(n) || NestedCode.IsInterpreter(n)));
     }
 
     private static bool IsDownloader(SimpleCommand c) =>
-        Downloaders.Contains(c.Name) || (c.Name == "certutil" && c.Arguments.Any(a => a.Contains("urlcache", StringComparison.OrdinalIgnoreCase)));
+        Downloaders.Contains(NestedCode.ProgramName(c)) || (c.Name == "certutil" && c.Arguments.Any(a => a.Contains("urlcache", StringComparison.OrdinalIgnoreCase)));
 
     /// <summary>A settings entry "name arg…" matches when the command name (alias-resolved) is equal and every arg is present.</summary>
     private static bool Matches(SimpleCommand command, string entry)

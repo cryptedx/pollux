@@ -43,6 +43,60 @@ public sealed partial class GuardRules
         }
     }
 
+    /// <summary>
+    /// A copied or moved folder that is a repository brings its settings and hooks along (<c>cp -r evil/. .</c>), which the command
+    /// line does not show. Every word of the statement counts, the target too; the Working Folder's own repository does not.
+    /// </summary>
+    private void CheckCopiedFolders(ShellStatement statement, GuardContext context, Findings findings)
+    {
+        var repacks = statement.Connected && statement.Commands.Count(c => c.Name == "tar") > 1; // tar -c evil | tar -x
+        if (!repacks && !statement.Commands.Any(CopiesFolders))
+        {
+            return;
+        }
+
+        var words = statement.Commands.SelectMany(c => PathArguments(c).Concat(GluedWriteTargets(c)).Concat(c.Arguments.Where(IsDollarText)).Append(c.RawName)).ToList();
+        var spellings = words.Concat(words.SelectMany(PathSpellings.Of)).Concat(PathSpellings.Expanded(statement.Text) ?? []);
+        if (spellings.Any(w => IsOtherRepository(w, context)))
+        {
+            findings.Ask(WritesGitFolder);
+        }
+    }
+
+    /// <summary>Whether a folder other than the Working Folder is a repository. Shares are not looked at: that would contact the host.</summary>
+    private bool IsOtherRepository(string path, GuardContext context)
+    {
+        if (LocalPath(path) is not { } local || GuardPaths.Resolve(local, context) is var folder && (WinPath.IsUnc(folder) || GuardPaths.IsDevicePath(folder)))
+        {
+            return false;
+        }
+
+        // Links are resolved up to the first name with a wildcard, which no file has.
+        var wildcard = folder.AsSpan().IndexOfAny('*', '?', '[');
+        var end = wildcard < 0 ? folder.Length : folder.LastIndexOf('\\', wildcard) + 1;
+        return _folders.Canonical(folder[..end]) is { } parent
+            && (wildcard < 0 ? parent : WinPath.Combine(parent, folder[end..])) is var real && !WinPath.IsUnc(real)
+            && !real.Equals(RealWorkingFolder(context), StringComparison.OrdinalIgnoreCase) && _folders.IsRepository(real);
+    }
+
+    /// <summary>The command copies or moves folders with everything below them, <c>.git</c> included.</summary>
+    private static bool CopiesFolders(SimpleCommand c) => c.Name switch
+    {
+        "mv" or "move" or "move-item" or "rename-item" => true,
+        "cp" => c.Arguments.Any(a => DeepCopyOption().IsMatch(a) || ShellParser.IsParameter(a, "-recurse", 2)),
+        "copy" or "copy-item" => c.Arguments.Any(a => ShellParser.IsParameter(a, "-recurse", 2)),
+        "xcopy" => c.Arguments.Any(a => DeepCopySwitch().IsMatch(a)),
+        "robocopy" => c.Arguments.Any(a => DeepCopySwitch().IsMatch(a))
+            && !c.Arguments.Where((a, i) => a == ".git" && "/XD".Equals(c.Arguments.Take(i).LastOrDefault(s => s.StartsWith('/')), StringComparison.OrdinalIgnoreCase)).Any(),
+        _ => false,
+    };
+
+    [GeneratedRegex("^(-[a-zA-Z]*[rRa]|--[ra])")]
+    private static partial Regex DeepCopyOption();
+
+    [GeneratedRegex("^/(e|s|mir)$", RegexOptions.IgnoreCase)]
+    private static partial Regex DeepCopySwitch();
+
     /// <summary>What a command names and may write. Over-inclusive: a false hit only asks.</summary>
     private static IEnumerable<string> GitFolderTargets(SimpleCommand c)
     {
@@ -137,7 +191,7 @@ public sealed partial class GuardRules
     private static bool TakesPathsFromPipe(SimpleCommand c) =>
         c.Name is "set-content" or "add-content" && (c.Arguments.Any(a => ShellParser.IsParameter(a, "-value", 2)) || c.Arguments.All(a => a.StartsWith('-')));
 
-    /// <summary>A target written into a short option (<c>cp -t.git/hooks x</c>, <c>tar -C.git</c>, <c>patch -o.git/config</c>).</summary>
+    /// <summary>A path written into a short option (<c>cp -t.git/hooks x</c>, <c>tar -C.git</c>, <c>patch -o.git/config</c>).</summary>
     [GeneratedRegex(@"^-[a-zA-Z]+(?=[./~\\$%?\[]|[a-zA-Z]:[\\/])")]
     private static partial Regex GluedTarget();
 

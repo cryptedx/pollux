@@ -17,18 +17,9 @@ internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incom
 {
     private static readonly NestedCode None = new([], false);
 
-    private static readonly HashSet<string> PosixShells = new(StringComparer.Ordinal) { "bash", "sh", "zsh", "dash", "ksh", "ash", "csh", "tcsh", "fish" };
+    private static readonly HashSet<string> PosixShells = new(StringComparer.Ordinal) { "bash", "sh", "zsh", "dash", "ksh", "ash", "mksh", "csh", "tcsh", "fish" };
 
-    /// <summary>Other interpreters that run their standard input when no script is named, with their options that take a value.</summary>
-    private static readonly Dictionary<string, string[]> Interpreters = new(StringComparer.Ordinal)
-    {
-        ["python"] = ["-W", "-X", "--check-hash-based-pycs"], ["pythonw"] = ["-W", "-X"], ["py"] = ["-W", "-X"],
-        ["node"] = ["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions"],
-        ["deno"] = ["-c", "--config", "--import-map"], ["bun"] = ["-r", "--preload", "--cwd"],
-        ["perl"] = ["-I"], ["ruby"] = ["-I", "-r", "-C", "-E"], ["php"] = ["-d", "-c", "-z"], ["lua"] = ["-l"], ["osascript"] = ["-l"],
-    };
-
-    /// <summary>Options that print something and end, so no input is run.</summary>
+    /// <summary>xargs options that print something and end.</summary>
     private static readonly HashSet<string> InfoOptions = new(StringComparer.Ordinal) { "--version", "-V", "-v", "--help", "-h" };
 
     /// <summary>Commands that write their arguments to the pipe.</summary>
@@ -48,6 +39,7 @@ internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incom
     public static NestedCode Of(SimpleCommand command, SimpleCommand? previous)
     {
         var args = command.Arguments;
+        var family = Interpreter.Family(command.Name);
         var nested = command.Name switch
         {
             "start-process" => Runs(StartedCommand(args)),
@@ -57,10 +49,11 @@ internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incom
             "source" or "." => args.Count > 0 && StandardInput.Contains(args[0]) ? null : None,
             "cmd" => Cmd(args),
             "wsl" => Wsl(args),
+            _ when IsToolbox(command.Name) => args.Count == 0 || args[0].StartsWith('-') ? None : Runs(Join(args)),
             "git" => GitOptions.Programs(args) is { } programs ? new(programs, true) : None,
             "powershell" or "pwsh" => PowerShell(command.Name, args),
-            _ when PosixShells.Contains(command.Name) => Posix(command.Name, args),
-            _ when Interpreters.TryGetValue(InterpreterName(command.Name), out var values) => RunsScript(InterpreterName(command.Name), args, values) ? None : new([], true),
+            _ when PosixShells.Contains(family) => Posix(family, args),
+            _ when Interpreter.Of(command.Name) is { } interpreter => interpreter.RunsScript(args, StandardInput) ? None : new([], true),
             _ => None,
         };
 
@@ -71,14 +64,14 @@ internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incom
         return cutText ? nested with { Incomplete = true } : nested;
     }
 
-    /// <summary>A POSIX shell or another interpreter, with or without a version (<c>tcsh</c>, <c>python3.12</c>, <c>deno</c>).</summary>
-    public static bool IsInterpreter(string name) => PosixShells.Contains(name) || Interpreters.ContainsKey(InterpreterName(name));
+    /// <summary>A POSIX shell or another interpreter, with or without a version (<c>bash-5.2</c>, <c>python3.12</c>, <c>deno</c>).</summary>
+    public static bool IsInterpreter(string name) => PosixShells.Contains(Interpreter.Family(name)) || Interpreter.Of(name) is not null;
 
-    /// <summary>The interpreter's name without its version: <c>python3.12</c> is <c>python</c>.</summary>
-    public static string InterpreterName(string name) => VersionSuffix().Replace(name, "");
+    /// <summary>One program that holds many commands: <c>busybox sh</c>, <c>busybox64 cp a b</c>.</summary>
+    private static bool IsToolbox(string name) => name is "busybox" or "busybox64" or "busybox64u" or "toybox";
 
-    [GeneratedRegex(@"(?<=^(python|pythonw|perl|ruby|php|lua|node))[\d.]+$")]
-    private static partial Regex VersionSuffix();
+    /// <summary>The command's name; for <c>busybox sh</c> it is <c>sh</c>.</summary>
+    public static string ProgramName(SimpleCommand c) => IsToolbox(c.Name) && c.Arguments.Count > 0 ? ShellParser.Canonical(c.Arguments[0]) : c.Name;
 
     /// <summary>The command runs <paramref name="code"/>; without any, it runs its standard input (null).</summary>
     private static NestedCode? Runs(string code) => code.Length == 0 ? null : new([code], false);
@@ -262,42 +255,6 @@ internal sealed partial record NestedCode(IReadOnlyList<string> Code, bool Incom
 
         var command = Join(args.Skip(i));
         return manages && command.Length == 0 ? None : Runs(command);
-    }
-
-    /// <summary>An interpreter names a script, a module or an option that only prints, so it does not run its input.</summary>
-    private static bool RunsScript(string name, IReadOnlyList<string> args, string[] valueOptions)
-    {
-        for (var i = 0; i < args.Count; i++)
-        {
-            var a = args[i];
-            if (StandardInput.Contains(a))
-            {
-                return false;
-            }
-
-            var prints = name switch
-            {
-                "python" or "pythonw" => a != "-v" && (InfoOptions.Contains(a) || a == "-VV"), // -v is verbose here
-                "py" => a != "-v" && (InfoOptions.Contains(a) || a is "-l" || a.StartsWith("-0", StringComparison.Ordinal) || a.StartsWith("--list", StringComparison.Ordinal)),
-                "php" => InfoOptions.Contains(a) || a is "-i" or "--info" or "--ini",
-                _ => InfoOptions.Contains(a),
-            };
-            if (prints || a == "--test" || a.StartsWith("-m", StringComparison.Ordinal))
-            {
-                return true; // python -m module, node --test
-            }
-
-            if (valueOptions.Contains(a, StringComparer.Ordinal))
-            {
-                i++;
-            }
-            else if (a.Length > 0 && a[0] != '-' && a != "run")
-            {
-                return true; // deno run and bun run name the script next
-            }
-        }
-
-        return false;
     }
 
     /// <summary>The text of an <c>Invoke-Expression</c> argument: itself, or the value of <c>-Command:…</c>.</summary>

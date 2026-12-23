@@ -193,6 +193,8 @@ public sealed class GuardRulesCredentialStoresAndNavigateTests
             return [];
         }
 
+        public bool IsRepository(string folder) => false;
+
         public string? Canonical(string path)
         {
             Touched.Add(path);

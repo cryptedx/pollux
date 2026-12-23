@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.8.3 — 2026-12-23
+
+### Security
+
+- **Copilot Guard Rules** judge many less common forms of commands like the usual ones: more shells and interpreters, also with a version in their name, targets written straight into an option, and paths in the spelling of another shell. They ask, and what is blocked stays blocked.
+- **Copying or moving a folder that is a repository of its own asks**, because its git settings and hooks come along.
+- **Variables that change which programs or code run** (`PATH`, `LD_PRELOAD`, `NODE_OPTIONS` and others) ask. Harmless values stay allowed.
+
+### Fixed
+
+- Searching for text such as `// TODO` no longer counts as reading from a network location.
+
 ## 1.8.2 — 2026-12-23
 
 ### Security

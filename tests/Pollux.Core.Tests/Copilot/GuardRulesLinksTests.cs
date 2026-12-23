@@ -25,6 +25,8 @@ public sealed class GuardRulesLinksTests
     {
         public IEnumerable<FolderEntry> Below(string folder) => below is not null && below.TryGetValue(folder, out var e) ? e : [];
 
+        public bool IsRepository(string folder) => false;
+
         public string? Canonical(string path)
         {
             if (unresolvable.Any(u => path.StartsWith(u, StringComparison.OrdinalIgnoreCase))) return null;

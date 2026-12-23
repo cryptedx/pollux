@@ -135,7 +135,7 @@ internal static partial class PathSpellings
 
     /// <summary><c>C:.env</c> is a file in the current folder of the drive.</summary>
     [GeneratedRegex(@"^[A-Za-z]:(?![\\/])")]
-    private static partial Regex DriveFolder();
+    public static partial Regex DriveFolder();
 
     /// <summary><c>$@</c>, <c>$*</c>, <c>$1</c>, <c>$!</c>, and the <c>$</c> of <c>$'…'</c> before a path.</summary>
     [GeneratedRegex(@"\$[@*!\d]|^\$(?=[./~\\])")]

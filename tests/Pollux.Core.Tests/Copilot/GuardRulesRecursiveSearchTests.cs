@@ -31,6 +31,8 @@ public sealed class GuardRulesRecursiveSearchTests
             return folders.TryGetValue(folder, out var files) ? files.Select(f => f.EndsWith('\\') ? FolderEntry.Folder(f.TrimEnd('\\')) : FolderEntry.File(f)) : [];
         }
 
+        public bool IsRepository(string folder) => false;
+
         public string? Canonical(string path) => path;
     }
 

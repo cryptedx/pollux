@@ -53,6 +53,8 @@ public sealed class ChatGuardTests
     {
         public IEnumerable<FolderEntry> Below(string f) => f == folder ? files.Select(FolderEntry.File) : [];
 
+        public bool IsRepository(string folder) => false;
+
         public string? Canonical(string path) => path;
     }
 

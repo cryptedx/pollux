@@ -32,6 +32,9 @@ public interface IFolderFiles
     /// links cannot be resolved (loop, access denied, I/O error): the caller fails closed.
     /// </summary>
     string? Canonical(string path);
+
+    /// <summary>Whether <paramref name="folder"/> (absolute) holds a <c>.git</c> of its own; with wildcards, whether a folder they match does.</summary>
+    bool IsRepository(string folder);
 }
 
 /// <summary>
@@ -47,4 +50,33 @@ public sealed class FileSystemFolderFiles : IFolderFiles
             .Select(static e => new FolderEntry(e.RelativePath.Replace('/', '\\'), e.Entry.IsDirectory && !e.IsLink, e.IsLink));
 
     public string? Canonical(string path) => Links.Resolve(path);
+
+    public bool IsRepository(string folder)
+    {
+        try
+        {
+            return Matching(folder).Prepend(folder).Any(f => Path.Exists(Path.Combine(f, ".git")));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return true; // cannot tell, so the copy asks
+        }
+    }
+
+    /// <summary>The folders a path with wildcards stands for; only the folders on the way are listed.</summary>
+    private static IEnumerable<string> Matching(string path)
+    {
+        if (!Glob.HasWildcard(path) || Path.GetDirectoryName(path) is not { } parent)
+        {
+            return [path];
+        }
+
+        var name = Path.GetFileName(path);
+        var pattern = Glob.SimplifySets(name);
+        return Glob.HasWildcard(name)
+            ? Matching(parent).Where(Directory.Exists).SelectMany(p => Directory.EnumerateDirectories(p, "*", Listing)).Where(d => Glob.Intersect(pattern, Path.GetFileName(d)))
+            : Matching(parent).Select(p => Path.Combine(p, name));
+    }
+
+    private static readonly EnumerationOptions Listing = new() { AttributesToSkip = FileAttributes.None, IgnoreInaccessible = true };
 }

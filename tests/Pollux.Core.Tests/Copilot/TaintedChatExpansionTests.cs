@@ -73,6 +73,8 @@ public sealed class TaintedChatExpansionTests
     {
         public IEnumerable<FolderEntry> Below(string folder) => [];
 
+        public bool IsRepository(string folder) => false;
+
         public string? Canonical(string path)
         {
             if (unresolvable.Any(u => path.StartsWith(u, StringComparison.OrdinalIgnoreCase))) return null;
